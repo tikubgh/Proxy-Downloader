@@ -104,13 +104,20 @@ UPDATE_MODE=false
 ROTATE_PW=false
 ACTION_CMD=""
 PURGE_DL=false
-for arg in "$@"; do
-    case "$arg" in
-        --update|-u) UPDATE_MODE=true ;;
-        --status) ACTION_CMD="status" ;;
-        --rotate-passwords) ROTATE_PW=true; UPDATE_MODE=true ;;
-        --uninstall) ACTION_CMD="uninstall" ;;
-        --purge-downloads) PURGE_DL=true ;;
+CLI_TG_TOKEN=""
+CLI_TG_CHAT=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --update|-u) UPDATE_MODE=true; shift ;;
+        --status) ACTION_CMD="status"; shift ;;
+        --rotate-passwords) ROTATE_PW=true; UPDATE_MODE=true; shift ;;
+        --uninstall) ACTION_CMD="uninstall"; shift ;;
+        --purge-downloads) PURGE_DL=true; shift ;;
+        --tg-token) CLI_TG_TOKEN="${2:-}"; shift 2 ;;
+        --tg-token=*) CLI_TG_TOKEN="${1#*=}"; shift ;;
+        --tg-chat) CLI_TG_CHAT="${2:-}"; shift 2 ;;
+        --tg-chat=*) CLI_TG_CHAT="${1#*=}"; shift ;;
+        *) shift ;;
     esac
 done
 
@@ -181,7 +188,7 @@ echo -e "${CYAN}╚════════════════════�
 
 if [ "$UPDATE_MODE" = true ] && [ -d "$STACK_DIR" ] && command -v docker &>/dev/null; then
     log_step "1" "Fast Update Mode: Preserving Host & Kernel Settings"
-    exec_step "Ensuring stack folders & permissions" bash -c "mkdir -p '$STACK_DIR'/{nginx/ariang,engine,downloads,vpn,terminal,stirling/configs,stirling/logs,stirling/tessdata} && sudo chmod 755 '$STACK_DIR/downloads' && sudo touch /opt/media_engine_drive.json /opt/media_engine_gofile.json /opt/media_engine_tg.json && sudo chmod 600 /opt/media_engine_drive.json /opt/media_engine_gofile.json /opt/media_engine_tg.json"
+    exec_step "Ensuring stack folders & permissions" bash -c "mkdir -p '$STACK_DIR'/{nginx/ariang,engine,downloads,vpn,terminal,stirling/configs,stirling/logs,stirling/tessdata} && sudo chmod 755 '$STACK_DIR/downloads' && for f in /opt/media_engine_drive.json /opt/media_engine_gofile.json /opt/media_engine_tg.json; do [ -d \"\$f\" ] && sudo rm -rf \"\$f\"; sudo touch \"\$f\"; sudo chmod 600 \"\$f\"; done"
     log_step "2" "Fast Update Mode: Skipping OS & Docker Installation"
     echo -e "  ${GREEN}✔${NC} ${BOLD}Host toolchain & Docker already installed${NC}"
 else
@@ -233,7 +240,7 @@ fi
 '
 exec_opt "Clearing conflicting host daemons (Apache, Nginx, BIND)" bash -c 'sudo systemctl stop nginx apache2 caddy lighttpd named bind9 dnsmasq 2>/dev/null || true; sudo systemctl disable nginx apache2 caddy lighttpd named bind9 dnsmasq 2>/dev/null || true; sudo systemctl mask nginx apache2 caddy lighttpd 2>/dev/null || true'
 exec_opt "Freeing host network ports (80, 8388)" bash -c 'for p in 80 8388; do sudo fuser -k -9 $p/tcp 2>/dev/null || true; sudo fuser -k -9 $p/udp 2>/dev/null || true; done'
-exec_step "Initializing stack folders & permissions" bash -c "mkdir -p '$STACK_DIR'/{nginx/ariang,engine,downloads,vpn,terminal,stirling/configs,stirling/logs,stirling/tessdata} && sudo chmod 755 '$STACK_DIR/downloads' && sudo touch /opt/media_engine_drive.json /opt/media_engine_gofile.json /opt/media_engine_tg.json && sudo chmod 600 /opt/media_engine_drive.json /opt/media_engine_gofile.json /opt/media_engine_tg.json"
+exec_step "Initializing stack folders & permissions" bash -c "mkdir -p '$STACK_DIR'/{nginx/ariang,engine,downloads,vpn,terminal,stirling/configs,stirling/logs,stirling/tessdata} && sudo chmod 755 '$STACK_DIR/downloads' && for f in /opt/media_engine_drive.json /opt/media_engine_gofile.json /opt/media_engine_tg.json; do [ -d \"\$f\" ] && sudo rm -rf \"\$f\"; sudo touch \"\$f\"; sudo chmod 600 \"\$f\"; done"
 
 log_step "2" "Installing Host Toolchain & Docker Runtime"
 exec_opt "Releasing package manager locks" bash -c 'sudo systemctl stop unattended-upgrades 2>/dev/null || true; sudo rm -f /var/lib/dpkg/lock* /var/lib/apt/lists/lock 2>/dev/null || true; sudo dpkg --configure -a || true'
@@ -309,6 +316,28 @@ SESSION_SECRET=$SESSION_SECRET
 VPN_PORT=$VPN_PORT
 ENVEOF
 umask 022
+
+if [ -n "$CLI_TG_TOKEN" ]; then
+    sudo python3 - "$CLI_TG_TOKEN" "$CLI_TG_CHAT" << 'PYTGEOF' || true
+import json, os, sys
+tok, cid = sys.argv[1].strip(), sys.argv[2].strip()
+p = '/opt/media_engine_tg.json'
+cur = {}
+try:
+    if os.path.isfile(p) and os.path.getsize(p) > 0:
+        with open(p, 'r', encoding='utf-8') as f: cur = json.load(f)
+except Exception:
+    cur = {}
+cur['bot_token'] = tok
+if cid:
+    cur['chat_id'] = cid
+cur['enabled'] = True
+cur.setdefault('default_engine', 'multi')
+cur.setdefault('alerts', {'downloads': True, 'low_disk': True, 'vpn': True, 'boot': True})
+with open(p, 'w', encoding='utf-8') as f:
+    json.dump(cur, f, indent=2)
+PYTGEOF
+fi
 
 cat > vpn/config.json << VPNEOF
 {
@@ -3690,12 +3719,31 @@ def update_telemetry():
             if alerts and _tg_load_conf().get('alerts', {}).get('downloads', True):
                 for _, amsg in alerts:
                     _emit_alert(amsg)
-            # Periodic VPN port uptime check (every 30s)
+            # Periodic VPN port uptime check (every 30s) via host bridge gateway
             if VPN_PORT and (now - last_vpn_chk > 30):
                 last_vpn_chk = now
                 try:
-                    out = subprocess.check_output(['ss', '-tuln'], text=True, stderr=subprocess.DEVNULL)
-                    vpn_up = (f":{VPN_PORT} " in out) or (f":{VPN_PORT}\n" in out)
+                    gw_ips = []
+                    try:
+                        with open('/proc/net/route', 'r') as rf:
+                            for ln in rf:
+                                fs = ln.strip().split()
+                                if len(fs) >= 3 and fs[1] == '00000000':
+                                    hx = fs[2]
+                                    if len(hx) == 8:
+                                        gw_ips.append('.'.join(str(int(hx[i:i+2], 16)) for i in (6, 4, 2, 0)))
+                    except Exception:
+                        pass
+                    if '172.17.0.1' not in gw_ips:
+                        gw_ips.append('172.17.0.1')
+                    vpn_up = False
+                    for gip in gw_ips:
+                        try:
+                            with socket.create_connection((gip, int(VPN_PORT)), timeout=2):
+                                vpn_up = True
+                                break
+                        except Exception:
+                            pass
                     if last_vpn_ok is not None and vpn_up != last_vpn_ok and _tg_load_conf().get('alerts', {}).get('vpn', True):
                         _emit_alert(f"🛡️ VPN Port {VPN_PORT} is now {'🟢 ONLINE' if vpn_up else '🔴 DOWN'}")
                     last_vpn_ok = vpn_up
@@ -4880,32 +4928,165 @@ def _get_public_base(conf=None):
                 pass
     return f"http://{_tg_cached_ip}" if _tg_cached_ip else "http://127.0.0.1"
 
+_tg_bot_usernames = {}
+_tg_menu_synced = set()
+
 def _tg_load_conf():
     default = {
-        'enabled': False, 'bot_token': '', 'chat_id': '', 'public_base_url': '',
-        'default_engine': 'multi', 'max_upload_mb': 45,
+        'enabled': True, 'bot_token': '', 'chat_id': '', 'public_base_url': '',
+        'default_engine': 'multi', 'max_upload_mb': 45, 'bot_username': '', 'pair_code': '',
         'alerts': {'downloads': True, 'low_disk': True, 'vpn': True, 'boot': True}
     }
     try:
         with tg_lock:
-            if os.path.exists(TG_CONF_FILE) and os.path.getsize(TG_CONF_FILE) > 0:
-                with open(TG_CONF_FILE, 'r', encoding='utf-8') as f:
-                    d = json.load(f)
-                if isinstance(d, dict):
-                    default.update({k: v for k, v in d.items() if k != 'alerts'})
-                    if isinstance(d.get('alerts'), dict):
-                        default['alerts'].update(d['alerts'])
+            for cand in (TG_CONF_FILE, os.path.join(DL_DIR, ".tg_conf.json")):
+                if os.path.isfile(cand) and os.path.getsize(cand) > 0:
+                    with open(cand, 'r', encoding='utf-8') as f:
+                        d = json.load(f)
+                    if isinstance(d, dict):
+                        default.update({k: v for k, v in d.items() if k != 'alerts'})
+                        if isinstance(d.get('alerts'), dict):
+                            default['alerts'].update(d['alerts'])
+                        if 'enabled' not in d and d.get('bot_token'):
+                            default['enabled'] = True
+                        break
     except Exception:
         pass
     return default
 
 def _tg_save_conf(c):
+    global TG_CONF_FILE
     with tg_lock:
-        os.makedirs(os.path.dirname(TG_CONF_FILE), exist_ok=True)
-        tmp = TG_CONF_FILE + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(c, f, indent=2)
-        os.replace(tmp, TG_CONF_FILE)
+        last_err = None
+        for cand in (TG_CONF_FILE, os.path.join(DL_DIR, ".tg_conf.json")):
+            try:
+                if os.path.isdir(cand):
+                    continue
+                dname = os.path.dirname(cand)
+                if dname:
+                    os.makedirs(dname, exist_ok=True)
+                with open(cand, 'w', encoding='utf-8') as f:
+                    json.dump(c, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                TG_CONF_FILE = cand
+                return
+            except OSError as e:
+                last_err = e
+                continue
+        if last_err:
+            raise last_err
+
+def _tg_get_bot_username(tok):
+    if not tok or '...' in tok:
+        return ''
+    if tok in _tg_bot_usernames:
+        return _tg_bot_usernames[tok]
+    try:
+        r = requests.get(f"https://api.telegram.org/bot{tok}/getMe", timeout=6).json()
+        if r.get('ok'):
+            u = str((r.get('result') or {}).get('username', '') or '').strip()
+            if u:
+                _tg_bot_usernames[tok] = u
+                return u
+    except Exception:
+        pass
+    return ''
+
+def _tg_sync_menu(tok):
+    if not tok or tok in _tg_menu_synced:
+        return
+    try:
+        cmds = [
+            {'command': 'start', 'description': 'Welcome & quick setup'},
+            {'command': 'status', 'description': 'VPS CPU, RAM, Disk, VPN & active tasks'},
+            {'command': 'files', 'description': 'Recent /downloads files & links'},
+            {'command': 'e1', 'description': 'Engine 1: Remote Upload (Single)'},
+            {'command': 'e3', 'description': 'Engine 3: Remote Upload (Multi)'},
+            {'command': 'e6', 'description': 'Engine 6: Google Drive Upload'},
+            {'command': 'e10', 'description': 'Engine 10: Live/HLS/DASH -> MKV'},
+            {'command': 'aria2', 'description': 'Aria2 16-Thread / Magnet download'},
+            {'command': 'paste', 'description': 'Create Private Paste snippet'},
+            {'command': 'dl', 'description': 'Get file in chat (<=45MB) or direct link'},
+            {'command': 'clean', 'description': 'Clean RAM cache & check disk'},
+            {'command': 'help', 'description': 'Show all commands & usage'},
+        ]
+        _tg_api(tok, 'setMyCommands', {'commands': cmds}, timeout=8)
+        _tg_menu_synced.add(tok)
+    except Exception:
+        pass
+
+def _tg_extract_secret(txt):
+    s = (txt or '').strip()
+    if not s:
+        return ''
+    low = s.lower()
+    for pfx in ('/start ', '/pair ', 'pair ', 'hi ', 'hello ', 'code ', 'secret '):
+        if low.startswith(pfx):
+            return s[len(pfx):].strip()
+    if s.startswith('/start@') and ' ' in s:
+        return s.split(None, 1)[1].strip()
+    return s
+
+def _tg_try_pair(tok, from_cid, txt, msg_id=None):
+    c = _tg_load_conf()
+    cid = str(c.get('chat_id', '') or '').strip()
+    candidate = _tg_extract_secret(txt)
+    secrets = [x for x in (DASH_PASS, PASTE_KEY, c.get('pair_code'), os.environ.get('TG_PAIR_CODE')) if x]
+    matched = bool(candidate and any(_ct_eq(candidate, sec) for sec in secrets))
+    if matched:
+        if msg_id:
+            try:
+                _tg_api(tok, 'deleteMessage', {'chat_id': from_cid, 'message_id': msg_id}, timeout=5)
+            except Exception:
+                pass
+        c['bot_token'] = tok
+        c['chat_id'] = str(from_cid)
+        c['enabled'] = True
+        bu = _tg_get_bot_username(tok)
+        if bu:
+            c['bot_username'] = bu
+        c.setdefault('alerts', {})
+        for k in ('downloads', 'low_disk', 'vpn', 'boot'):
+            c['alerts'][k] = True
+        _tg_save_conf(c)
+        _tg_sync_menu(tok)
+        base = _get_public_base(c)
+        _log_event(f"Telegram bot auto-paired & enabled for Chat ID {from_cid}")
+        _tg_api(tok, 'sendMessage', {
+            'chat_id': from_cid,
+            'text': (
+                f"✅ Auto-Paired & Telegram Bot Enabled!\n\n"
+                f"🆔 Admin Chat ID: {from_cid}\n"
+                f"🤖 Status: ACTIVE (Downloads, Low Disk, VPN, Boot Alerts ON)\n"
+                f"🌐 Dashboard: {base}\n\n"
+                f"You don't need to return to the web control panel!\n"
+                f"Send any URL, magnet link, or file (<=20MB) anytime, or tap /help."
+            ),
+            'disable_web_page_preview': True
+        }, timeout=10)
+        return 'paired'
+    if not cid:
+        low = (txt or '').strip().lower()
+        if low in ('hi', 'hello', 'hey', '/start', 'start', '/pair', 'pair', '/help'):
+            _tg_api(tok, 'sendMessage', {
+                'chat_id': from_cid,
+                'text': (
+                    f"👋 Hi! Chat ID Auto-Detected: {from_cid}\n\n"
+                    f"🔐 Reply right here with your VPS Dashboard Password (or Secret Pair Code) "
+                    f"to automatically enable & link this bot to your account — no need to go back to the VPS control panel!\n\n"
+                    f"(Your password message will be auto-deleted after pairing.)"
+                ),
+                'disable_web_page_preview': True
+            }, timeout=10)
+            return 'prompted'
+        _tg_api(tok, 'sendMessage', {
+            'chat_id': from_cid,
+            'text': f"🔒 Not paired yet (Detected Chat ID: {from_cid}). Reply with your VPS Dashboard Password to auto-pair & enable, or click Auto-Detect in /telegram.",
+            'disable_web_page_preview': True
+        }, timeout=10)
+        return 'prompted'
+    return ''
 
 def _tg_api(token, method, payload=None, files=None, timeout=15):
     url = f"https://api.telegram.org/bot{token}/{method}"
@@ -5247,9 +5428,9 @@ def _tg_handle_command(token, chat_id, text):
             _tg_launch_engine(token, chat_id, pend['url'], reply_choice_map[cmd])
             return
 
-    if cmd in ('/start', '/help'):
+    if cmd in ('/start', '/help', 'hi', 'hello', 'hey'):
         help_txt = (
-            "🚀 Unified 13-Engine VPS Controller\n\n"
+            "🚀 Unified 13-Engine VPS Controller (ACTIVE)\n\n"
             "Send any bare URL (or magnet:) -> I will ask which engine (1, 2, 3, 4, 6, 10, Aria2) to use and show live progress!\n"
             "Or send any file/video/photo (<=20MB) directly -> saved to /downloads!\n\n"
             "/status — CPU, RAM, Disk, VPN & active tasks\n"
@@ -5360,18 +5541,23 @@ def tg_bot_worker():
         c = _tg_load_conf()
         tok = str(c.get('bot_token', '') or '').strip()
         cid = str(c.get('chat_id', '') or '').strip()
-        if not tok or not c.get('enabled'):
+        en = bool(c.get('enabled', True))
+        if not tok:
             time.sleep(3)
             continue
+        _tg_sync_menu(tok)
         try:
             r = requests.get(f"https://api.telegram.org/bot{tok}/getUpdates", params={'offset': offset, 'timeout': 25}, timeout=32).json()
             if r.get('ok'):
                 for upd in r.get('result', []):
                     offset = upd['update_id'] + 1
+                    c = _tg_load_conf()
+                    cid = str(c.get('chat_id', '') or '').strip()
+                    en = bool(c.get('enabled', True))
                     cb = upd.get('callback_query')
                     if cb:
                         from_cid = str((cb.get('message') or {}).get('chat', {}).get('id') or cb.get('from', {}).get('id') or '')
-                        if not cid or from_cid != cid:
+                        if not cid or not en or from_cid != cid:
                             continue
                         data = str(cb.get('data', ''))
                         try:
@@ -5398,12 +5584,17 @@ def tg_bot_worker():
                     from_cid = str(msg.get('chat', {}).get('id', ''))
                     if from_cid:
                         _tg_last_seen_chat = from_cid
-                    if not cid or from_cid != cid:
+                    txt = msg.get('text', '') or msg.get('caption', '')
+                    mid = msg.get('message_id')
+                    if txt and (not cid or not en or from_cid != cid or txt.strip().lower().startswith('/pair ')):
+                        pair_res = _tg_try_pair(tok, from_cid, txt, msg_id=mid)
+                        if pair_res:
+                            continue
+                    if not cid or not en or from_cid != cid:
                         continue
                     if msg.get('document') or msg.get('video') or msg.get('audio') or msg.get('photo'):
                         threading.Thread(target=_tg_handle_incoming_media, args=(tok, cid, msg), daemon=True).start()
                         continue
-                    txt = msg.get('text', '') or msg.get('caption', '')
                     if txt:
                         threading.Thread(target=_tg_handle_command, args=(tok, cid, txt), daemon=True).start()
         except Exception:
@@ -5411,15 +5602,133 @@ def tg_bot_worker():
 
 threading.Thread(target=tg_bot_worker, daemon=True).start()
 
-TG_HTML = r"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Telegram Bot Controller</title><style>:root{--bg:#0a0c10;--card:#14171f;--text:#e2e8f0;--accent:#0ea5e9}body{background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;padding:20px;max-width:850px;margin:auto}h2{border-bottom:2px solid #2d3748;padding-bottom:10px;display:flex;justify-content:space-between;align-items:center}.box{background:var(--card);border:1px solid #2d3748;border-radius:10px;padding:20px;margin-bottom:18px}label{display:block;font-size:12px;color:#94a3b8;margin-bottom:5px;font-weight:700}input,select{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #334155;background:#000;color:#fff;font-size:14px;margin-bottom:14px;outline:none}.chk{display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:14px}input[type=checkbox]{width:auto;margin:0}button{padding:11px 16px;border-radius:8px;border:none;font-weight:700;cursor:pointer;background:var(--accent);color:#000;margin-right:8px}a.btn{text-decoration:none;background:#334155;color:#fff;padding:7px 14px;border-radius:6px;font-size:13px;font-weight:700}.step{margin:8px 0;padding-left:6px;border-left:3px solid #0ea5e9;font-size:13px;line-height:1.6}</style></head><body><h2><span>🤖 Telegram Bot Controller &amp; Alerts</span><a class="btn" href="/">↩ Dashboard</a></h2><div class="box"><div class="chk"><input type="checkbox" id="tg_en"><strong>Enable Telegram Bot Remote Controller</strong></div><label>Bot Token (from @BotFather):</label><input type="password" id="tg_tok" placeholder="123456789:AA..."><label>Authorized Admin Chat ID (only this chat can control your VPS):</label><div style="display:flex;gap:8px;margin-bottom:14px"><input type="text" id="tg_cid" placeholder="Your numeric Telegram user/chat ID" style="margin:0"><button onclick="detectChat()" style="background:#334155;color:#fff;white-space:nowrap">🔍 Auto-Detect</button></div><label>Public Base URL (leave blank to auto-detect VPS Public IP):</label><input type="text" id="tg_pub" placeholder="e.g. https://myvps.example.com or blank"><label>Fallback Engine (for /start scripts or webhooks):</label><select id="tg_eng"><option value="multi">Engine 3: Multi Connection Disk Upload</option><option value="disk">Engine 1: Single Connection Disk Upload</option><option value="live">Engine 10: Live/HLS/DASH -> MKV</option><option value="ram">Engine 2: Proxy Link (Single)</option><option value="swarm">Engine 4: Proxy Link (Multi)</option><option value="drive">Engine 6: Google Drive Upload</option></select><label style="margin-top:6px">Automatic Monitoring Alerts:</label><div class="chk"><input type="checkbox" id="al_dl" checked>Download Completed / Failed</div><div class="chk"><input type="checkbox" id="al_disk" checked>Low Disk Space Guard Triggered</div><div class="chk"><input type="checkbox" id="al_vpn" checked>VPN Port Uptime (Down / Restored)</div><div class="chk"><input type="checkbox" id="al_boot" checked>VPS Reboot Start &amp; Boot Completed</div><div style="margin-top:16px"><button onclick="saveTg()">💾 Save &amp; Apply</button><button onclick="testTg()" style="background:#10b981">📨 Send Test Alert</button></div><div id="tg_msg" style="margin-top:12px;font-size:13px;color:#10b981"></div></div><div class="box"><h3 style="margin-top:0">📲 Step-by-Step Guide: Connect From Telegram App</h3><div class="step"><b>Step 1:</b> Open Telegram and search for <code>@BotFather</code> (blue verified tick). Tap <b>Start</b> and send <code>/newbot</code>.</div><div class="step"><b>Step 2:</b> Pick a display name (e.g. <i>My VPS Media</i>) and a username ending in <code>bot</code> (e.g. <i>myvps_media_bot</i>). Copy the <b>HTTP API Token</b> BotFather gives you.</div><div class="step"><b>Step 3:</b> Paste that Token above, click <b>💾 Save &amp; Apply</b>, and make sure <b>Enable Telegram Bot</b> is checked.</div><div class="step"><b>Step 4:</b> Open your new bot link (<code>t.me/your_bot_name</code>) in Telegram, tap <b>Start</b>, and send <code>hi</code>.</div><div class="step"><b>Step 5:</b> Come back here and click <b>🔍 Auto-Detect</b> (fills your numeric Chat ID automatically), click <b>💾 Save &amp; Apply</b>, then click <b>📨 Send Test Alert</b>!</div></div><div class="box"><h3 style="margin-top:0">📱 Interactive Bot Commands &amp; Features</h3><pre style="margin:0;color:#cbd5e1;font-size:12px;line-height:1.5;overflow-x:auto">Any bare URL / magnet: — Replies with buttons asking Engine 1, 2, 3, 4, 6, 10, Aria2 + shows live progress bar!
+TG_HTML = r"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Telegram Bot Controller</title><style>:root{--bg:#0a0c10;--card:#14171f;--text:#e2e8f0;--accent:#0ea5e9}body{background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;padding:20px;max-width:880px;margin:auto}h2{border-bottom:2px solid #2d3748;padding-bottom:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}.box{background:var(--card);border:1px solid #2d3748;border-radius:10px;padding:20px;margin-bottom:18px}label{display:block;font-size:12px;color:#94a3b8;margin-bottom:5px;font-weight:700}input,select{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #334155;background:#000;color:#fff;font-size:14px;margin-bottom:14px;outline:none}.chk{display:flex;align-items:center;gap:10px;margin-bottom:10px;font-size:14px;cursor:pointer}input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:#10b981;cursor:pointer}.enable-banner{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;background:#0b1320;border:2px solid #10b981;border-radius:10px;padding:14px 16px;margin-bottom:16px}button{padding:11px 16px;border-radius:8px;border:none;font-weight:700;cursor:pointer;background:var(--accent);color:#000;margin-right:8px}a.btn{text-decoration:none;background:#334155;color:#fff;padding:7px 14px;border-radius:6px;font-size:13px;font-weight:700}.step{margin:8px 0;padding-left:8px;border-left:3px solid #0ea5e9;font-size:13px;line-height:1.6}.msgbox{margin-top:12px;padding:12px 14px;border-radius:8px;font-size:13px;font-weight:700;display:none}</style></head><body><h2><span>🤖 Telegram Bot Controller &amp; Alerts</span><div style="display:flex;gap:8px;align-items:center"><span id="tg_badge" style="font-size:12px;padding:6px 10px;border-radius:6px;background:#1e293b;color:#94a3b8;font-weight:700">Loading...</span><a class="btn" href="/">↩ Dashboard</a></div></h2><div class="box"><div class="enable-banner"><label class="chk" style="margin:0;color:#fff;font-size:15px"><input type="checkbox" id="tg_en" checked onchange="syncEn(this.checked)"><span>✅ Enable Telegram Bot Remote Controller</span></label><select id="tg_en_sel" onchange="syncEn(this.value==='1')" style="width:auto;min-width:190px;margin:0;padding:8px 12px;font-weight:700;border-color:#10b981"><option value="1">🟢 Enabled (Active)</option><option value="0">⛔ Disabled (Paused)</option></select></div><label>1. Bot Token (from @BotFather):</label><input type="password" id="tg_tok" placeholder="123456789:AA..."><div id="pair_box" style="display:none;background:#06201a;border:1px solid #10b981;border-radius:8px;padding:12px 14px;margin-bottom:14px;font-size:13px"><div style="font-weight:700;color:#10b981;margin-bottom:6px">⚡ Zero-Touch Auto-Pair Ready (No need to come back here!):</div><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><a id="pair_link_btn" href="#" target="_blank" style="text-decoration:none;background:#10b981;color:#000;padding:9px 14px;border-radius:6px;font-weight:700;font-size:13px">🚀 Open Bot &amp; Auto-Pair in 1 Tap</a><button type="button" onclick="copySecretCode()" style="background:#334155;color:#fff;font-size:12px;padding:9px 12px">📋 Copy Secret Pair Code</button></div><div style="font-size:12px;color:#cbd5e1;margin-top:8px">Or simply message <code>hi</code> to your bot on Telegram, then reply with your VPS Dashboard Password — it will auto-detect your Chat ID, check Enable, and activate all alerts automatically!</div></div><label>2. Authorized Admin Chat ID (auto-filled when you pair or click Auto-Detect):</label><div style="display:flex;gap:8px;margin-bottom:14px"><input type="text" id="tg_cid" placeholder="Leave blank & pair from Telegram OR click Auto-Detect" style="margin:0"><button type="button" onclick="detectChat()" style="background:#0ea5e9;color:#000;white-space:nowrap">🔍 Auto-Detect &amp; Enable</button></div><label>Public Base URL (leave blank to auto-detect VPS Public IP):</label><input type="text" id="tg_pub" placeholder="e.g. https://myvps.example.com or blank"><label>Fallback Engine (for API/automation webhooks):</label><select id="tg_eng"><option value="multi">Engine 3: Multi Connection Disk Upload</option><option value="disk">Engine 1: Single Connection Disk Upload</option><option value="live">Engine 10: Live/HLS/DASH -> MKV</option><option value="ram">Engine 2: Proxy Link (Single)</option><option value="swarm">Engine 4: Proxy Link (Multi)</option><option value="drive">Engine 6: Google Drive Upload</option></select><label style="margin-top:6px">Automatic Monitoring Alerts:</label><label class="chk"><input type="checkbox" id="al_dl" checked><span>Download Completed / Failed</span></label><label class="chk"><input type="checkbox" id="al_disk" checked><span>Low Disk Space Guard Triggered</span></label><label class="chk"><input type="checkbox" id="al_vpn" checked><span>VPN Port Uptime (Down / Restored)</span></label><label class="chk"><input type="checkbox" id="al_boot" checked><span>VPS Reboot Start &amp; Boot Completed</span></label><div style="margin-top:16px"><button type="button" onclick="saveTg(false)">💾 Save &amp; Apply</button><button type="button" onclick="testTg()" style="background:#10b981">📨 Send Test Alert</button></div><div id="tg_msg" class="msgbox"></div></div><div class="box"><h3 style="margin-top:0">📲 Zero-Touch Guide: Connect From Telegram App</h3><div class="step"><b>Step 1:</b> Open Telegram, search <code>@BotFather</code> (verified), tap <b>Start</b>, send <code>/newbot</code>, and copy your <b>HTTP API Token</b>.</div><div class="step"><b>Step 2:</b> Paste that Token above and click <b>💾 Save &amp; Apply</b> (Enable is already checked!).</div><div class="step"><b>Step 3 (Automatic):</b> Click the green <b>🚀 Open Bot &amp; Auto-Pair in 1 Tap</b> button above (or open your bot in Telegram, send <code>hi</code>, and reply with your VPS Dashboard Password).</div><div class="step"><b>Step 4:</b> The bot deletes your password message, binds your Chat ID automatically, sets <b>Enabled = ON</b>, activates all alerts, and sends you a confirmation inside Telegram — no need to return here!</div></div><div class="box"><h3 style="margin-top:0">📱 Interactive Bot Commands &amp; Features</h3><pre style="margin:0;color:#cbd5e1;font-size:12px;line-height:1.5;overflow-x:auto">Any bare URL / magnet: — Replies with buttons asking Engine 1, 2, 3, 4, 6, 10, Aria2 + shows live progress bar!
 Send File/Video/Photo  — Auto-saves files &lt;=20MB to /downloads with direct link
-/status                — CPU, RAM, Disk, VPN & active tasks
-/files                 — Recent /downloads files & stream links
-/clean                 — Clean RAM cache & check disk
+/status                — CPU, RAM, Disk, VPN &amp; active tasks
+/files                 — Recent /downloads files &amp; stream links
+/clean                 — Clean RAM cache &amp; check disk
 /e1 &lt;url&gt; .. /e10      — Direct engine launch with live progress
 /aria2 &lt;url|magnet&gt;    — Direct Aria2 16-Thread launch with live progress
 /paste &lt;text&gt;          — Create Private Paste on VPS
-/dl &lt;fid or name&gt;      — Upload file &lt;=45MB in chat or send direct link</pre></div><script>async function loadTg(){let r=await fetch("/api/telegram/config");let d=await r.json();document.getElementById("tg_en").checked=!!d.enabled;document.getElementById("tg_tok").value=d.bot_token||"";document.getElementById("tg_cid").value=d.chat_id||"";document.getElementById("tg_pub").value=d.public_base_url||"";document.getElementById("tg_eng").value=d.default_engine||"multi";let al=d.alerts||{};document.getElementById("al_dl").checked=al.downloads!==false;document.getElementById("al_disk").checked=al.low_disk!==false;document.getElementById("al_vpn").checked=al.vpn!==false;document.getElementById("al_boot").checked=al.boot!==false}async function saveTg(){let payload={enabled:document.getElementById("tg_en").checked,bot_token:document.getElementById("tg_tok").value.trim(),chat_id:document.getElementById("tg_cid").value.trim(),public_base_url:document.getElementById("tg_pub").value.trim(),default_engine:document.getElementById("tg_eng").value,alerts:{downloads:document.getElementById("al_dl").checked,low_disk:document.getElementById("al_disk").checked,vpn:document.getElementById("al_vpn").checked,boot:document.getElementById("al_boot").checked}};let r=await fetch("/api/telegram/config",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});let d=await r.json();document.getElementById("tg_msg").innerText=d.success?"✅ Saved Telegram settings!":"❌ "+(d.error||"Failed")}async function detectChat(){let tok=document.getElementById("tg_tok").value.trim();if(!tok)return alert("Enter Bot Token first, then send 'hi' to your bot on Telegram!");let r=await fetch("/api/telegram/detect_chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({bot_token:tok})});let d=await r.json();if(d.chat_id){document.getElementById("tg_cid").value=d.chat_id;document.getElementById("tg_msg").innerText="✅ Detected Chat ID: "+d.chat_id}else alert(d.error||"Send a message to your bot first, then click Auto-Detect!")}async function testTg(){await saveTg();let r=await fetch("/api/telegram/test",{method:"POST"});let d=await r.json();alert(d.success?"Test message sent!":"Failed: "+(d.error||"Check Token & Chat ID"))}loadTg();</script></body></html>"""
+/dl &lt;fid or name&gt;      — Upload file &lt;=45MB in chat or send direct link</pre></div><script>
+let PAIR_CODE = "";
+function syncEn(v){
+  document.getElementById("tg_en").checked = !!v;
+  document.getElementById("tg_en_sel").value = v ? "1" : "0";
+}
+function showMsg(txt, ok){
+  let el = document.getElementById("tg_msg");
+  el.style.display = "block";
+  el.style.background = ok ? "#062e24" : "#3a0d12";
+  el.style.border = "1px solid " + (ok ? "#10b981" : "#ef4444");
+  el.style.color = ok ? "#34d399" : "#fca5a5";
+  el.innerText = txt;
+}
+function updateBanner(d){
+  let b = document.getElementById("tg_badge");
+  let en = d.enabled !== false;
+  if(d.has_token && d.chat_id && en){
+    b.innerText = "🟢 BOT ACTIVE (Chat " + d.chat_id + ")";
+    b.style.background = "#064e3b"; b.style.color = "#34d399";
+  } else if(d.has_token && !d.chat_id){
+    b.innerText = "🟡 TOKEN SAVED — WAITING FOR TELEGRAM PAIR";
+    b.style.background = "#451a03"; b.style.color = "#fbbf24";
+  } else if(!en){
+    b.innerText = "⛔ BOT DISABLED";
+    b.style.background = "#450a0a"; b.style.color = "#f87171";
+  } else {
+    b.innerText = "⚪ NOT CONFIGURED";
+    b.style.background = "#1e293b"; b.style.color = "#94a3b8";
+  }
+  let pb = document.getElementById("pair_box");
+  if(d.pair_code) PAIR_CODE = d.pair_code;
+  if(d.pair_link){
+    document.getElementById("pair_link_btn").href = d.pair_link;
+    document.getElementById("pair_link_btn").innerText = "🚀 Open @" + (d.bot_username || "Bot") + " & Auto-Pair in 1 Tap";
+    pb.style.display = "block";
+  } else if(d.has_token && !d.chat_id){
+    pb.style.display = "block";
+  }
+}
+function copySecretCode(){
+  if(!PAIR_CODE) return alert("Pair code unavailable");
+  if(navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(PAIR_CODE).then(()=>showMsg("📋 Copied Secret Pair Code! Paste it in your Telegram bot chat.", true));
+  else prompt("Copy Secret Pair Code:", PAIR_CODE);
+}
+async function loadTg(){
+  try{
+    let r = await fetch("/api/telegram/config");
+    let d = await r.json();
+    syncEn(d.enabled !== false);
+    document.getElementById("tg_tok").value = d.bot_token || "";
+    document.getElementById("tg_cid").value = d.chat_id || "";
+    document.getElementById("tg_pub").value = d.public_base_url || "";
+    document.getElementById("tg_eng").value = d.default_engine || "multi";
+    let al = d.alerts || {};
+    document.getElementById("al_dl").checked = al.downloads !== false;
+    document.getElementById("al_disk").checked = al.low_disk !== false;
+    document.getElementById("al_vpn").checked = al.vpn !== false;
+    document.getElementById("al_boot").checked = al.boot !== false;
+    updateBanner(d);
+  }catch(e){showMsg("❌ Failed to load config: "+e.message, false);}
+}
+async function saveTg(quiet){
+  let payload = {
+    enabled: document.getElementById("tg_en").checked,
+    bot_token: document.getElementById("tg_tok").value.trim(),
+    chat_id: document.getElementById("tg_cid").value.trim(),
+    public_base_url: document.getElementById("tg_pub").value.trim(),
+    default_engine: document.getElementById("tg_eng").value,
+    alerts: {
+      downloads: document.getElementById("al_dl").checked,
+      low_disk: document.getElementById("al_disk").checked,
+      vpn: document.getElementById("al_vpn").checked,
+      boot: document.getElementById("al_boot").checked
+    }
+  };
+  try{
+    let r = await fetch("/api/telegram/config",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+    let txt = await r.text();
+    let d = {};
+    try{ d = JSON.parse(txt); }catch(_){ return showMsg("❌ Server error ("+r.status+"): "+txt.slice(0,180), false); }
+    if(!r.ok || !d.success) return showMsg("❌ Save failed: "+(d.error||"Unknown error"), false);
+    updateBanner(d);
+    if(!quiet){
+      if(d.notified) showMsg("✅ Saved & Applied! Bot is ENABLED and confirmation sent to your Telegram.", true);
+      else if(d.bot_username && !payload.chat_id) showMsg("✅ Token Saved & Listening (@"+d.bot_username+")! Now send your Secret Code to your bot on Telegram or click Auto-Pair above.", true);
+      else showMsg("✅ Saved & Applied! Telegram Bot settings updated.", true);
+    }
+    return true;
+  }catch(e){showMsg("❌ Network error while saving: "+e.message, false); return false;}
+}
+async function detectChat(){
+  let tok = document.getElementById("tg_tok").value.trim();
+  if(!tok) return showMsg("⚠️ Enter Bot Token first, then send 'hi' to your bot on Telegram!", false);
+  try{
+    let r = await fetch("/api/telegram/detect_chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({bot_token:tok})});
+    let d = await r.json();
+    if(d.chat_id){
+      document.getElementById("tg_cid").value = d.chat_id;
+      syncEn(true);
+      await saveTg(true);
+      showMsg("✅ Auto-Detected Chat ID ("+d.chat_id+"), ENABLED Bot & Saved! Confirmation sent to Telegram.", true);
+    } else {
+      showMsg("⚠️ "+(d.error||"Send 'hi' to your bot first, then click Auto-Detect!"), false);
+    }
+  }catch(e){showMsg("❌ Auto-Detect error: "+e.message, false);}
+}
+async function testTg(){
+  syncEn(true);
+  await saveTg(true);
+  try{
+    let r = await fetch("/api/telegram/test",{method:"POST"});
+    let d = await r.json();
+    if(d.success) showMsg("📨 Test Notification sent to your Telegram app!", true);
+    else showMsg("❌ Test failed: "+(d.error||"Check Bot Token & Chat ID"), false);
+  }catch(e){showMsg("❌ Test error: "+e.message, false);}
+}
+loadTg();
+</script></body></html>"""
 
 @app.route('/telegram')
 def telegram_page():
@@ -5429,46 +5738,84 @@ def telegram_page():
 
 @app.route('/api/telegram/config', methods=['GET', 'POST'])
 def api_tg_config():
-    c = _tg_load_conf()
-    if request.method == 'GET':
-        safe = dict(c)
-        if safe.get('bot_token'):
-            t = safe['bot_token']
-            safe['bot_token'] = t if len(t) < 12 else (t[:6] + '...' + t[-4:])
-            safe['has_token'] = True
-        return jsonify(safe)
-    d = request.get_json(silent=True) or {}
-    tok_in = str(d.get('bot_token', '') or '').strip()
-    if tok_in and '...' not in tok_in:
-        c['bot_token'] = tok_in
-    c['enabled'] = bool(d.get('enabled', c.get('enabled', False)))
-    c['chat_id'] = str(d.get('chat_id', c.get('chat_id', '')) or '').strip()
-    c['public_base_url'] = str(d.get('public_base_url', c.get('public_base_url', '')) or '').strip()
-    c['default_engine'] = str(d.get('default_engine', c.get('default_engine', 'multi')) or 'multi')
-    if isinstance(d.get('alerts'), dict):
-        c['alerts'].update(d['alerts'])
-    _tg_save_conf(c)
-    return jsonify({'success': True})
+    try:
+        c = _tg_load_conf()
+        if request.method == 'GET':
+            safe = dict(c)
+            raw_tok = str(safe.get('bot_token') or '').strip()
+            bu = str(safe.get('bot_username') or '').strip() or (_tg_get_bot_username(raw_tok) if raw_tok else '')
+            safe['bot_username'] = bu
+            safe['pair_code'] = DASH_PASS
+            safe['pair_link'] = f"https://t.me/{bu}?start={urllib.parse.quote(DASH_PASS)}" if bu else ''
+            if raw_tok:
+                safe['bot_token'] = raw_tok if len(raw_tok) < 12 else (raw_tok[:6] + '...' + raw_tok[-4:])
+                safe['has_token'] = True
+            return jsonify(safe)
+        d = request.get_json(silent=True) or {}
+        tok_in = str(d.get('bot_token', '') or '').strip()
+        if tok_in and '...' not in tok_in:
+            c['bot_token'] = tok_in
+        c['enabled'] = bool(d.get('enabled', True))
+        c['chat_id'] = str(d.get('chat_id', c.get('chat_id', '')) or '').strip()
+        c['public_base_url'] = str(d.get('public_base_url', c.get('public_base_url', '')) or '').strip()
+        c['default_engine'] = str(d.get('default_engine', c.get('default_engine', 'multi')) or 'multi')
+        if isinstance(d.get('alerts'), dict):
+            c['alerts'].update(d['alerts'])
+        raw_tok = str(c.get('bot_token') or '').strip()
+        bu = _tg_get_bot_username(raw_tok) if raw_tok else ''
+        if bu:
+            c['bot_username'] = bu
+        _tg_save_conf(c)
+        if raw_tok:
+            _tg_sync_menu(raw_tok)
+        notified = False
+        if c.get('enabled') and raw_tok and c.get('chat_id'):
+            try:
+                res = _tg_api(raw_tok, 'sendMessage', {
+                    'chat_id': str(c['chat_id']),
+                    'text': f"✅ Telegram Bot Settings Saved & Applied!\n🤖 Status: ENABLED\n🌐 Dashboard: {_get_public_base(c)}",
+                    'disable_web_page_preview': True
+                }, timeout=8)
+                notified = bool(res.get('ok'))
+            except Exception:
+                pass
+        return jsonify({
+            'success': True, 'enabled': c['enabled'], 'has_token': bool(raw_tok),
+            'chat_id': c['chat_id'], 'bot_username': bu, 'pair_code': DASH_PASS,
+            'pair_link': f"https://t.me/{bu}?start={urllib.parse.quote(DASH_PASS)}" if bu else '',
+            'notified': notified
+        })
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/telegram/detect_chat', methods=['POST'])
 def api_tg_detect():
     d = request.get_json(silent=True) or {}
-    tok = str(d.get('bot_token') or _tg_load_conf().get('bot_token') or '').strip()
+    conf = _tg_load_conf()
+    tok = str(d.get('bot_token') or '').strip()
     if not tok or '...' in tok:
-        tok = str(_tg_load_conf().get('bot_token') or '').strip()
+        tok = str(conf.get('bot_token') or '').strip()
     if not tok:
         return jsonify({'error': 'Bot token required'}), 400
+    # Persist new token right away so background poller starts listening immediately
+    if tok != conf.get('bot_token'):
+        conf['bot_token'] = tok
+        conf['enabled'] = True
+        try:
+            _tg_save_conf(conf)
+        except Exception:
+            pass
     if _tg_last_seen_chat:
         return jsonify({'chat_id': _tg_last_seen_chat})
     try:
-        res = requests.get(f"https://api.telegram.org/bot{tok}/getUpdates", params={'limit': 5, 'timeout': 2}, timeout=6).json()
+        res = requests.get(f"https://api.telegram.org/bot{tok}/getUpdates", params={'limit': 10, 'timeout': 2}, timeout=6).json()
         for upd in reversed(res.get('result', [])):
             msg = upd.get('message') or upd.get('edited_message')
             if msg and msg.get('chat', {}).get('id'):
                 return jsonify({'chat_id': str(msg['chat']['id'])})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
-    return jsonify({'error': 'No messages found yet — send a message to your bot first.'}), 404
+    return jsonify({'error': 'No messages found yet — send hi or your secret code to your bot first.'}), 404
 
 @app.route('/api/telegram/test', methods=['POST'])
 def api_tg_test():
@@ -6451,10 +6798,11 @@ Link:     http://$SERVER_IP/it-tools/
 Password: $DASH_PASS
 
 🤖 --- 5. TELEGRAM BOT CONTROLLER, FEEDS & LOGS ---
-Config:   http://$SERVER_IP/telegram
-RSS Feeds:http://$SERVER_IP/feeds
-Logs:     http://$SERVER_IP/logs
-Password: $DASH_PASS
+Config:     http://$SERVER_IP/telegram
+Pair Code:  $DASH_PASS   (Send to your Telegram bot to auto-pair & enable!)
+RSS Feeds:  http://$SERVER_IP/feeds
+Logs:       http://$SERVER_IP/logs
+Password:   $DASH_PASS
 
 📁 --- 6. FILE BROWSER / DOWNLOADS (ZIP & EXTRACT) ---
 Link:     http://$SERVER_IP/files/
