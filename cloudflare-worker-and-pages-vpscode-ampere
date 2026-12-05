@@ -585,14 +585,14 @@ RUN echo "force-unsafe-io" > /etc/dpkg/dpkg.cfg.d/force-unsafe-io && \
     if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then \
         apt-get install -y --no-install-recommends gcc python3-dev libffi-dev libssl-dev libjpeg-dev zlib1g-dev; \
     fi && \
-    pip install --no-cache-dir --prefer-binary flask requests psutil waitress rarfile py7zr yt-dlp streamlink Pillow segno && \
-    (pip install --no-cache-dir --prefer-binary cloudscraper curl_cffi || true) && \
+    pip install --no-cache-dir --prefer-binary flask requests psutil waitress rarfile py7zr yt-dlp streamlink Pillow segno telethon && \
+    (pip install --no-cache-dir --prefer-binary cloudscraper curl_cffi cryptg || true) && \
     if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then \
         apt-get purge -y gcc python3-dev libffi-dev libssl-dev libjpeg-dev zlib1g-dev && apt-get autoremove -y; \
     fi && \
     apt-get clean && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 COPY app.py .
-RUN python3 -c "import flask, requests, psutil, waitress, yt_dlp, PIL, segno" && python3 -m py_compile app.py
+RUN python3 -c "import flask, requests, psutil, waitress, yt_dlp, PIL, segno, telethon" && python3 -m py_compile app.py
 CMD ["python3", "-u", "app.py"]
 ENGEOF
 
@@ -907,6 +907,7 @@ GUARDS_FILE = os.path.join(DL_DIR, ".guards.json")
 SHORTLINKS_FILE = os.path.join(DL_DIR, ".shortlinks.json")
 DROPS_FILE = os.path.join(DL_DIR, ".drops.json")
 FEEDS_FILE = os.path.join(DL_DIR, ".feeds.json")
+TG_LINKS_FILE = os.path.join(DL_DIR, ".tg_links.json")
 TG_CONF_FILE = os.environ.get("TG_CONF_FILE", "/opt/media_engine_tg.json")
 if not os.path.exists(os.path.dirname(TG_CONF_FILE)):
     TG_CONF_FILE = os.path.join(DL_DIR, ".tg_conf.json")
@@ -914,6 +915,7 @@ guards_lock = threading.Lock()
 shortlinks_lock = threading.RLock()
 drops_lock = threading.RLock()
 feeds_lock = threading.RLock()
+tg_links_lock = threading.RLock()
 tg_lock = threading.Lock()
 live_procs = {}
 live_procs_lock = threading.Lock()
@@ -1562,7 +1564,7 @@ class DriveRangeFile(HttpRangeFile):
 
 LOGIN_HTML = r"""<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Restricted Area</title><style>body{background:#0a0c10;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0}.box{background:#14171f;padding:40px;border-radius:12px;border:1px solid #2d3748;text-align:center;box-shadow:0 10px 30px rgba(0,0,0,0.5);width:100%;max-width:350px}input{padding:15px;border-radius:8px;border:1px solid #333;background:#000;color:#fff;margin-bottom:20px;width:100%;box-sizing:border-box;font-size:16px;outline:none;text-align:center}input:focus{border-color:#00b3ff}button{padding:15px;background:#00b3ff;border:none;color:#fff;border-radius:8px;cursor:pointer;width:100%;font-size:16px;font-weight:bold;transition:0.2s}button:hover{background:#0099cc}h2{margin-top:0;margin-bottom:25px}#err{color:#ef4444;font-size:13px;margin-bottom:12px;display:none}</style></head><body><div class="box"><h2>🔒 Secure Engine Master</h2><div id="err"></div><form onsubmit="event.preventDefault(); login();"><input type="password" id="pw" placeholder="Enter Password" autofocus required><button type="submit">Unlock Dashboard</button></form></div><script>async function login(){let r=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('pw').value,scope:'dash'})});let d=await r.json();if(d.success)window.location.reload();else{let e=document.getElementById('err');e.innerText=d.error||'Invalid password';e.style.display='block';}}</script></body></html>"""
 
-HTML = r"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Unified 13-Engine Master</title><style>:root{--bg:#0a0c10;--card:#14171f;--text:#e2e8f0;--accent:#00b3ff;--success:#10b981;--danger:#ef4444;--warn:#f59e0b;--purple:#8b5cf6;--ram:#06b6d4;--multi:#f97316;--swarm:#ec4899;--drive:#10b981;--gofile:#ff7675}body{background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;padding:20px;max-width:1240px;margin:auto}h2{border-bottom:2px solid #333;padding-bottom:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}.status-dot{height:12px;width:12px;background:var(--danger);border-radius:50%;display:inline-block;box-shadow:0 0 8px var(--danger);transition:.3s}.engine-box{background:var(--card);padding:20px;border-radius:10px;border:1px solid #2d3748;margin-bottom:20px}.engine-title{font-weight:700;font-size:1.15em;margin-bottom:14px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}.engine-tasks{display:grid;gap:10px;margin-top:14px;border-top:1px dashed #2d3748;padding-top:12px}.engine-tasks:empty{display:none}.input-group{display:flex;gap:10px;margin-bottom:10px;flex-wrap:wrap}input,select,textarea{flex:1;padding:13px;border-radius:8px;border:1px solid #333;background:#000;color:#fff;font-size:15px;outline:none;min-width:140px}button{padding:11px 16px;border-radius:8px;border:none;background:var(--accent);color:#fff;font-weight:700;cursor:pointer;transition:.2s;white-space:nowrap}button:hover{opacity:.85}.monitors{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin-bottom:16px}.monitor-card{background:var(--card);padding:14px;border-radius:8px;text-align:center;border:1px solid #2d3748}.monitor-value{font-size:14px;font-weight:700;margin-top:6px;color:var(--accent);white-space:nowrap}.network-card{grid-column:1 / -1}.guard-bar{background:#111622;border:1px solid #2d3748;border-radius:10px;padding:12px 16px;margin-bottom:16px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}.guard-bar input{flex:none;width:72px;padding:6px 8px;font-size:13px;text-align:center}.fbtn{padding:6px 11px;font-size:12px;background:#1e293b;color:#cbd5e1;border:1px solid #334155}.fbtn.active{background:var(--accent);color:#000;border-color:var(--accent)}.file-card{background:#0b0f17;padding:14px;border-radius:8px;position:relative;border:1px solid #334155}.file-name{font-weight:700;font-size:1em;word-break:break-all;margin-bottom:6px}.file-status{color:var(--warn);font-size:.88em;margin-bottom:6px}progress{width:100%;height:9px;border-radius:5px;margin-bottom:8px;accent-color:var(--success)}.link-box{display:flex;gap:5px;margin-top:8px;align-items:center;background:#000;padding:6px;border-radius:6px;border:1px solid #333}.link-box input{margin:0;flex:1;padding:7px;border:1px solid #555;background:#111;color:#00ffcc;font-family:monospace;font-size:12px}.btn-group{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}.btn-red{background:transparent;border:1px solid var(--danger);color:var(--danger)}.btn-red:hover{background:var(--danger);color:#fff}.zip-item{display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-bottom:1px solid #333;flex-wrap:wrap;gap:8px}.pill{text-decoration:none;color:#fff;padding:6px 12px;border-radius:6px;font-weight:700;font-size:12px;display:inline-flex;align-items:center;gap:5px}</style></head><body><h2><span>🚀 Unified 13-Engine Master</span><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><a class="pill" href="/paste" target="_blank" style="background:linear-gradient(135deg,#06b6d4,#0284c7)">📋 Pastebin</a><a class="pill" href="/player" target="_blank" style="background:linear-gradient(135deg,#ef4444,#b91c1c)">🎬 Player</a><a class="pill" href="/pdf/" target="_blank" style="background:linear-gradient(135deg,#e11d48,#9f1239)">📄 PDF Tools</a><a class="pill" href="/it-tools/" target="_blank" style="background:linear-gradient(135deg,#6366f1,#4338ca)">🧰 IT-Tools</a><a class="pill" href="/telegram" target="_blank" style="background:linear-gradient(135deg,#0ea5e9,#0369a1)">🤖 Telegram</a><a class="pill" href="/feeds" target="_blank" style="background:linear-gradient(135deg,#f97316,#c2410c)">📡 Feeds</a><a class="pill" href="/logs" target="_blank" style="background:linear-gradient(135deg,#475569,#1e293b)">📜 Logs</a><a class="pill" href="/files/" target="_blank" style="background:linear-gradient(135deg,#00b3ff,#0077b6)">📁 Files</a><a class="pill" href="/terminal" target="_blank" style="background:linear-gradient(135deg,#10b981,#059669)">💻 Terminal</a><a class="pill" href="/aria2" target="_blank" style="background:linear-gradient(135deg,#a855f7,#7c3aed)">📥 Aria2</a><a class="pill" href="/vpn-panel" target="_blank" style="background:linear-gradient(135deg,#f59e0b,#d97706)">🛡️ VPN</a><button onclick="lockDash()" class="pill" style="background:#334155;border:1px solid #475569;cursor:pointer">🔒 Lock</button><span style="font-size:13px;color:#888">Port 80 <span class="status-dot" id="dot" style="background:var(--success);box-shadow:0 0 8px var(--success)"></span></span></div></h2><div class="monitors"><div class="monitor-card"><div>CPU Load</div><div class="monitor-value" id="cpu">--</div></div><div class="monitor-card"><div>RAM (Used/Free/Total)</div><div class="monitor-value" id="ram" style="color:var(--ram)">--</div></div><div class="monitor-card"><div>Swap (Used/Free/Total)</div><div class="monitor-value" id="swap" style="color:var(--warn)">--</div></div><div class="monitor-card"><div>Disk (Used/Free/Total)</div><div class="monitor-value" id="disk" style="color:var(--success)">--</div></div><div class="monitor-card network-card"><div>Network Traffic (WAN)</div><div class="monitor-value" id="net" style="color:var(--success)">--</div></div></div><div class="guard-bar" id="guard_bar"><div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span id="guard_badge" style="font-weight:700;font-size:13px;color:var(--success)">🛡️ Space Guards: OK</span><label style="font-size:12px;color:#94a3b8">Min Disk (GB): <input type="number" step="0.5" min="0.5" id="g_disk" value="2"></label><label style="font-size:12px;color:#94a3b8">Min RAM (MB): <input type="number" step="10" min="32" id="g_ram" value="150"></label><label style="font-size:12px;color:#94a3b8">Retain (Days, 0=Keep): <input type="number" step="1" min="0" id="g_ret" value="0"></label><label style="font-size:12px;color:#94a3b8;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="g_pause" checked style="width:auto"> Auto-Pause</label><button onclick="saveGuards()" style="padding:7px 12px;font-size:12px;background:#334155">Save Guards</button></div><div style="display:flex;gap:8px;flex-wrap:wrap"><button onclick="quickClean(false)" style="padding:8px 13px;font-size:12px;background:#10b981;color:#000">🧹 Quick Clean (Cache &amp; Temp)</button><button onclick="if(confirm('Delete finished task files from /downloads as well?')) quickClean(true)" class="btn-red" style="padding:8px 13px;font-size:12px">🗑 Purge Finished Files</button></div></div><div class="guard-bar" id="task_toolbar" style="padding:10px 16px"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong style="font-size:13px;color:#cbd5e1">📋 Engine Tasks Filter:</strong><button class="fbtn active" id="f_all" onclick="setFilter('all')">All (<span id="cnt_all">0</span>)</button><button class="fbtn" id="f_active" onclick="setFilter('active')">⏳ Active (<span id="cnt_active">0</span>)</button><button class="fbtn" id="f_done" onclick="setFilter('done')">✅ Completed (<span id="cnt_done">0</span>)</button><button class="fbtn" id="f_err" onclick="setFilter('err')">❌ Errors (<span id="cnt_err">0</span>)</button></div><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><span style="font-size:12px;color:#64748b">Live tasks display inside their matching engine box below</span><button onclick="clearCompleted()" style="background:#334155;color:#fff;padding:7px 12px;font-size:12px">🧹 Clear Finished</button></div></div><div class="engine-box"><div class="engine-title"><span style="color:var(--purple)">💿 Engine 1: Remote Upload to VPS Disk (Single Connection)</span></div><div class="input-group"><input type="text" id="url_disk" placeholder="Paste link to remote upload sequentially (single connection) to VPS disk..."><button onclick="addFile('disk')" style="background:var(--purple)">Remote Upload (Single)</button></div><div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#94a3b8"><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="disk_autodrv" style="width:auto;min-width:0"> Auto-Mirror to Drive</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="disk_delafter" style="width:auto;min-width:0"> Free Local After Drive Mirror</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="disk_autotg" style="width:auto;min-width:0"> Auto-Send to Telegram</label></div><div class="engine-tasks" id="tasks_e1"></div></div><div class="engine-box"><div class="engine-title"><span style="color:var(--ram)">⚡ Engine 2: Convert Link to Proxy Link (Single Connection)</span></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_ram" placeholder="Paste link to convert into a single-connection VPS proxy stream..."><button onclick="addFile('ram')" style="background:var(--ram);color:#000">Convert to Proxy Link</button></div><div class="engine-tasks" id="tasks_e2"></div></div><div class="engine-box"><div class="engine-title"><span style="color:var(--multi)">🚀 Engine 3: Remote Upload to VPS Disk (Multi Connection)</span></div><div class="input-group"><input type="text" id="url_multi" placeholder="Paste link to remote upload via multi-connection swarm to VPS disk..."><button onclick="addFile('multi')" style="background:var(--multi);color:#000">Remote Upload (Multi)</button></div><div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#94a3b8"><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="multi_autodrv" style="width:auto;min-width:0"> Auto-Mirror to Drive</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="multi_delafter" style="width:auto;min-width:0"> Free Local After Drive Mirror</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="multi_autotg" style="width:auto;min-width:0"> Auto-Send to Telegram</label></div><div class="engine-tasks" id="tasks_e3"></div></div><div class="engine-box"><div class="engine-title"><span style="color:var(--swarm)">🌪️ Engine 4: Convert Link to Proxy Link (Multi Connection)</span></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_swarm" placeholder="Paste link to convert into a multi-connection RAM proxy link..."><button onclick="addFile('swarm')" style="background:var(--swarm);color:#fff">Convert to Multi Proxy</button></div><div class="engine-tasks" id="tasks_e4"></div></div><div class="engine-box" style="border-color:#0ea5e9"><div class="engine-title"><span style="color:#38bdf8">📚 Batch URL Queue (Multi-Link Concurrency Manager)</span></div><textarea id="batch_urls" rows="3" placeholder="Paste multiple URLs (one per line) to queue automatically..." style="width:100%;box-sizing:border-box;font-family:monospace;font-size:13px;margin-bottom:10px"></textarea><div class="input-group"><select id="batch_type"><option value="multi">Engine 3: Remote Upload (Multi)</option><option value="disk">Engine 1: Remote Upload (Single)</option><option value="live">Engine 10: Live Stream -> MKV</option><option value="ram">Engine 2: Proxy Link (Single)</option><option value="swarm">Engine 4: Proxy Link (Multi)</option><option value="drive">Engine 6: Upload to Drive</option><option value="drive_swarm">Engine 6: Swarm Upload to Drive</option></select><select id="batch_conc" style="max-width:190px"><option value="1">1 Concurrent</option><option value="2" selected>2 Concurrent</option><option value="3">3 Concurrent</option><option value="4">4 Concurrent</option><option value="5">5 Concurrent</option></select><button onclick="submitBatch()" style="background:#0ea5e9;color:#000">📥 Queue Batch</button></div><div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#94a3b8"><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="batch_autodrv" style="width:auto;min-width:0"> Auto-Mirror to Drive</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="batch_delafter" style="width:auto;min-width:0"> Free Local After Mirror</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="batch_autotg" style="width:auto;min-width:0"> Auto-Send to Telegram</label></div><div id="batch_msg" style="font-size:12px;color:#10b981;margin-top:8px"></div><div id="batch_summary" style="font-size:12px;color:#94a3b8;margin-top:4px"></div></div><div class="engine-box" style="border-color:#ef4444"><div class="engine-title"><span style="color:#f87171">📺 Engine 10: Live &amp; VOD Stream Downloader (On-the-Fly Growing .MKV)</span></div><div class="input-group"><input type="text" id="url_live" placeholder="Paste .m3u8 (HLS), .mpd (DASH), .m3u, RTMP, RTSP, or video page URL..."><select id="live_qual" style="max-width:150px"><option value="best">Best Quality</option><option value="1080">Max 1080p</option><option value="720">Max 720p</option><option value="480">Max 480p</option><option value="audio">Audio Only</option></select><button onclick="addLiveStream()" style="background:#ef4444;color:#fff">🎬 Stream &amp; Remux to MKV</button></div><div class="input-group" style="margin-bottom:8px"><input type="text" id="live_headers" placeholder="Optional Headers (e.g. Referer: https://... | Cookie: ... | User-Agent: ...)" style="font-size:13px;padding:10px"></div><div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#94a3b8;margin-bottom:6px"><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="live_subs" style="width:auto;min-width:0"> Embed Subtitles</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="live_autodrv" style="width:auto;min-width:0"> Auto-Mirror to Drive</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="live_delafter" style="width:auto;min-width:0"> Free Local After Mirror</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="live_autotg" style="width:auto;min-width:0"> Auto-Send to Telegram</label></div><div style="font-size:12px;color:#94a3b8">Supports HLS/DASH/M3U/RTMP/HTTPS with ffmpeg + streamlink + yt-dlp fallback, Pause/Resume &amp; immediate growing <code>.mkv</code> playback/download. DRM/Widevine streams cannot be decrypted and will report an error.</div><div class="engine-tasks" id="tasks_e10"></div></div><div class="engine-box" style="border-color:#10b981"><div class="engine-title"><span style="color:#10b981">📡 Engine 5: Direct Transfer (P2P RAM &amp; Disk Relay)</span></div><div class="input-group" style="margin-bottom:10px"><div style="flex:1;background:#000;border:1px solid #333;border-radius:8px;padding:5px"><div style="color:#aaa;font-size:11px;padding-left:10px">Box 1: Direct P2P</div><input type="file" id="file_p2p" multiple style="border:none;width:100%;color:#fff;font-size:14px;padding:5px 10px"></div><button onclick="initUpload('p2p')" style="background:#10b981;color:#000">Generate P2P Link</button></div><div class="input-group" style="margin-bottom:10px"><div style="flex:1;background:#000;border:1px solid #333;border-radius:8px;padding:5px"><div style="color:#aaa;font-size:11px;padding-left:10px">Box 2: Disk Buffered</div><input type="file" id="file_disk_relay" multiple style="border:none;width:100%;color:#fff;font-size:14px;padding:5px 10px"></div><button onclick="initUpload('disk_relay')" style="background:#059669;color:#fff">Generate Disk Link</button></div><div class="input-group" style="margin-bottom:12px"><div style="flex:1;background:#000;border:1px solid #333;border-radius:8px;padding:5px"><div style="color:#aaa;font-size:11px;padding-left:10px">Box 3: Direct Folder Upload</div><input type="file" id="file_folder" webkitdirectory directory multiple style="border:none;width:100%;color:#fff;font-size:14px;padding:5px 10px"></div><button onclick="initUpload('folder')" style="background:#047857;color:#fff">Upload Folder</button></div><div style="border-top:1px solid #2d3748;padding-top:12px"><div style="font-size:12px;color:#10b981;font-weight:700;margin-bottom:8px">Box 4: Guest Upload Dropzone Link (Shareable External Drop Portal):</div><div class="input-group" style="margin-bottom:8px"><input type="text" id="drop_lbl" placeholder="Folder Label (e.g. client_docs)" style="padding:10px;font-size:13px"><select id="drop_exp" style="max-width:140px;padding:10px;font-size:13px"><option value="24h">24 Hours</option><option value="1h">1 Hour</option><option value="7d">7 Days</option><option value="never">Never</option></select><input type="number" id="drop_max" value="10" min="1" max="500" placeholder="Max files" style="max-width:110px;padding:10px;font-size:13px"><input type="password" id="drop_pw" placeholder="Optional Password" style="max-width:160px;padding:10px;font-size:13px"><button onclick="createDrop()" style="background:#10b981;color:#000;padding:10px 14px;font-size:13px">🎁 Create Drop Link</button></div><div id="drop_list"></div></div><div class="engine-tasks" id="tasks_e5"></div></div><div class="engine-box" style="border-color:var(--drive)"><div class="engine-title"><span style="color:var(--drive)">☁️ Engine 6: Google One Backend</span> <span class="status-dot" id="drive_dot" style="margin-left:10px"></span></div><div id="drive_auth_panel" style="display:flex;flex-direction:column;gap:10px;margin-bottom:15px"><div class="input-group" style="margin-bottom:0"><input type="text" id="drive_cid" placeholder="🔑 Client ID..."></div><div class="input-group" style="margin-bottom:0"><input type="password" id="drive_csec" placeholder="🔑 Client Secret..."></div><div class="input-group" style="margin-bottom:0"><input type="password" id="drive_rt" placeholder="🔑 Refresh Token..."></div><button onclick="connectDrive()" style="background:#4b5563;color:#fff;width:100%">Save to Server Vault &amp; Connect</button></div><div id="drive_connected_panel" style="display:none;margin-bottom:15px;align-items:center;gap:10px;background:#0d1117;padding:15px;border-radius:8px;border:1px solid var(--success)"><span id="drive_email" style="color:var(--success);font-weight:700;flex:1">✅ Server Vault Active. Connected to Drive.</span><button onclick="disconnectDrive()" class="btn-red">Delete Server Vault Keys</button></div><div class="input-group" style="margin-bottom:10px"><input type="text" id="drive_folder_id" placeholder="Optional: Destination Google Drive Folder Link or ID (leave blank for Root)..."></div><div class="input-group" style="margin-bottom:10px"><input type="text" id="url_drive" placeholder="Box 1: Single-Thread Upload to Drive..."><button onclick="addFile('drive')" style="background:var(--drive);color:#000">Upload (RAM)</button></div><div class="input-group" style="margin-bottom:10px"><input type="text" id="url_drive_swarm" placeholder="Box 2: Multi-Thread Swarm Upload to Drive..."><button onclick="addFile('drive_swarm')" style="background:var(--drive);color:#000">Swarm Upload</button></div><div class="input-group" style="margin-bottom:10px"><input type="text" id="url_drive_zip" placeholder="Box 3: Link to Drive Folder, ZIP, RAR..."><button onclick="listDriveArchive()" style="background:var(--drive);color:#000">Stream Contents</button></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_drive_direct" placeholder="Box 4: Paste Drive Link to Generate Direct Link..."><button onclick="addFile('drive_direct')" style="background:var(--drive);color:#000">Generate Link</button></div><div id="zip_contents" style="margin-top:10px;display:none;background:#0d1117;padding:15px;border-radius:8px;border:1px solid var(--success)"></div><div class="engine-tasks" id="tasks_e6"></div></div><div class="engine-box" style="border-color:var(--gofile)"><div class="engine-title" style="justify-content:space-between"><span style="color:var(--gofile)">📂 Engine 7: Gofile.io VLC Streaming &amp; Downloader <span class="status-dot" id="gofile_dot" style="margin-left:8px"></span></span><button id="gf_proxy_btn" onclick="toggleGofileProxy()" style="padding:6px 11px;font-size:12px;background:#334155">Public Proxy Fallback: OFF</button></div><div id="gofile_auth_panel" style="display:flex;flex-direction:column;gap:10px;margin-bottom:15px"><div class="input-group" style="margin-bottom:0"><input type="password" id="gofile_token" placeholder="🔑 Gofile Account Token..."></div><button onclick="connectGofile()" style="background:#4b5563;color:#fff;width:100%">Save to Server Vault &amp; Connect</button></div><div id="gofile_connected_panel" style="display:none;margin-bottom:15px;align-items:center;gap:10px;background:#0d1117;padding:15px;border-radius:8px;border:1px solid var(--gofile)"><span id="gofile_info" style="color:var(--gofile);font-weight:700;flex:1">✅ Server Vault Active. Connected to Gofile.</span><button onclick="disconnectGofile()" class="btn-red">Delete Token</button></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_gofile" placeholder="Paste Gofile Link (e.g. https://gofile.io/d/xxxxxx or direct link)..."><button onclick="listGofileArchive()" style="background:var(--gofile);color:#000">Stream Contents</button></div><div id="gofile_contents" style="margin-top:10px;display:none;background:#0d1117;padding:15px;border-radius:8px;border:1px solid var(--gofile)"></div><div class="engine-tasks" id="tasks_e7"></div></div><div class="engine-box" style="border-color:#f59e0b"><div class="engine-title"><span style="color:#f59e0b">📦 Engine 8: Archive Extractor</span></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_engine8" placeholder="Paste direct link to ZIP, RAR, 7Z, TAR archive file..."><button onclick="listEngine8Archive()" style="background:#f59e0b;color:#000">Inspect &amp; Extract Archive</button></div><div id="engine8_contents" style="margin-top:10px;display:none;background:#0d1117;padding:15px;border-radius:8px;border:1px solid #f59e0b"></div></div><div class="engine-box" style="border-color:#06b6d4"><div class="engine-title" style="justify-content:space-between"><span style="color:#06b6d4">📋 Engine 9: Private Pastebin &amp; Code Snippet Hub</span><a href="/paste" target="_blank" style="text-decoration:none;background:#06b6d4;color:#000;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:700">Open Full Studio &amp; API Docs ↗</a></div><div class="input-group"><input type="text" id="paste_title" placeholder="Title / Filename (e.g. setup.sh, error.log)..." style="min-width:200px"><select id="paste_lang" style="max-width:150px"><option value="auto">Auto Lang</option><option value="bash">Bash</option><option value="python">Python</option><option value="json">JSON</option><option value="yaml">YAML</option><option value="nginx">Nginx</option><option value="javascript">JS</option><option value="html">HTML</option><option value="sql">SQL</option><option value="markdown">Markdown</option><option value="text">Plain Text</option></select><select id="paste_exp" style="max-width:170px"><option value="7d">Expires: 7 Days</option><option value="1h">Expires: 1 Hour</option><option value="24h">Expires: 24 Hours</option><option value="30d">Expires: 30 Days</option><option value="never">Never Expires</option><option value="burn">🔥 Burn After Reading</option></select><input type="password" id="paste_pw" placeholder="Optional Password..." style="max-width:190px"></div><textarea id="paste_body" rows="4" placeholder="Paste code, logs, configs, or notes here..." style="width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #333;background:#000;color:#00ffcc;font-family:monospace;font-size:13px;resize:vertical;outline:none;margin-bottom:10px"></textarea><div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center"><button onclick="createDashPaste()" style="background:#06b6d4;color:#000">🚀 Create Paste Link</button><input type="file" id="paste_file_in" onchange="loadPasteFile(this)" style="max-width:240px;padding:8px;font-size:12px"><span id="paste_res" style="flex:1"></span></div><div id="dash_pastes" style="margin-top:12px"></div></div><div class="engine-box" style="border-color:#e11d48"><div class="engine-title" style="justify-content:space-between"><span style="color:#fb7185">📄 Engine 11: All-in-One Office PDF Toolkit (Stirling-PDF)</span><a href="/pdf/" target="_blank" style="text-decoration:none;background:#e11d48;color:#fff;padding:8px 14px;border-radius:6px;font-size:13px;font-weight:700">Open Stirling-PDF Studio ↗</a></div><div style="font-size:13px;color:#94a3b8">Private offline-capable PDF suite: Merge, Split, Compress, OCR, Watermark, Sign, Password-Protect, and convert PDF ↔ Word/Images directly inside your VPS without external uploads.</div></div><div class="engine-box" style="border-color:#6366f1"><div class="engine-title" style="justify-content:space-between"><span style="color:#818cf8">🧰 Engine 12: IT-Tools, URL Shortener &amp; Image Compressor</span><div style="display:flex;gap:8px;flex-wrap:wrap"><a href="/it-tools/qrcode-generator" target="_blank" style="text-decoration:none;background:#4f46e5;color:#fff;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:700">📱 QR Generator ↗</a><a href="/it-tools/" target="_blank" style="text-decoration:none;background:#6366f1;color:#fff;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:700">Launch 80+ IT-Tools ↗</a></div></div><div class="input-group"><input type="text" id="sl_url" placeholder="Long URL to shorten (https://...)"><input type="text" id="sl_code" placeholder="Custom slug (optional e.g. invoice)" style="max-width:230px"><button onclick="createShortlink()" style="background:#6366f1;color:#fff">🔗 Shorten Link</button></div><div id="sl_list" style="margin-bottom:14px"></div><div style="border-top:1px solid #2d3748;padding-top:12px"><div style="font-size:12px;color:#94a3b8;font-weight:700;margin-bottom:8px">🖼️ Image Compressor &amp; Format Converter (WEBP / JPEG / PNG):</div><div class="input-group" style="margin-bottom:4px"><input type="file" id="img_in" accept="image/*" style="padding:9px;font-size:13px"><select id="img_fmt" style="max-width:130px"><option value="WEBP">WEBP</option><option value="JPEG">JPEG</option><option value="PNG">PNG</option></select><input type="number" id="img_q" value="80" min="10" max="95" placeholder="Quality" style="max-width:100px"><input type="number" id="img_w" value="0" min="0" placeholder="Max Width (0=keep)" style="max-width:150px"><button onclick="compressImg()" style="background:#8b5cf6;color:#fff">⚡ Compress</button></div><div id="img_res" style="font-size:12px;color:#10b981;margin-top:6px"></div></div></div><div class="engine-box" style="border-color:#ef4444"><div class="engine-title" style="justify-content:space-between"><span style="color:#f87171">🎬 Engine 13: JS Player, M3U Playlist &amp; ffmpeg Media Studio</span><div style="display:flex;gap:8px;flex-wrap:wrap"><a href="/player" target="_blank" style="text-decoration:none;background:#ef4444;color:#fff;padding:7px 14px;border-radius:6px;font-size:12px;font-weight:700">▶ Open JS Player ↗</a><a href="/playlist.m3u" target="_blank" style="text-decoration:none;background:#334155;color:#fff;padding:7px 12px;border-radius:6px;font-size:12px;font-weight:700">⬇ Export .m3u</a><button onclick="copyM3uLink()" style="padding:7px 12px;font-size:12px;background:#0ea5e9;color:#000">📋 Copy M3U Network URL</button></div></div><div style="font-size:13px;color:#94a3b8;margin-bottom:12px">Streams <code>/downloads</code>, Engine 10 growing <code>.mkv</code> streams, active proxy tasks, and mounted Drive/Gofile folders cleanly in JS Player / VLC — plus quick background ffmpeg Remux / Compress / MP3 / Trim tools.</div><div class="input-group" style="margin-bottom:8px"><select id="fx_pick"><option value="">-- Select media file in /downloads (or click Refresh) --</option></select><button onclick="loadFxPicker()" style="background:#334155;padding:9px 12px;font-size:12px">↻ Refresh Files</button><select id="fx_op" style="max-width:210px" onchange="document.getElementById('fx_trim_box').style.display=(this.value==='trim'?'flex':'none')"><option value="remux_mp4">Fast Remux → .mp4</option><option value="compress_tg">Compress 720p for Telegram</option><option value="extract_audio">Extract Audio (.mp3)</option><option value="trim">Trim / Cut Clip</option></select><button onclick="runMediaFx()" style="background:#ef4444;color:#fff">⚡ Run Media Studio</button></div><div id="fx_trim_box" class="input-group" style="display:none;margin-bottom:8px"><input type="text" id="fx_start" value="00:00:00" placeholder="Start HH:MM:SS" style="font-size:13px;padding:9px"><input type="text" id="fx_dur" value="00:01:00" placeholder="Duration HH:MM:SS" style="font-size:13px;padding:9px"></div><div class="engine-tasks" id="tasks_e13"></div></div><div class="engine-box" style="border-color:#a855f7"><div class="engine-title" style="justify-content:space-between"><span style="color:#c084fc">📥 Aria2 Unified Bridge (16-Thread HTTP / Torrent / Magnet)</span><a href="/aria2" target="_blank" style="text-decoration:none;background:#a855f7;color:#fff;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:700">Open AriaNg Full UI ↗</a></div><div class="input-group" style="margin-bottom:0"><input type="text" id="aria2_url" placeholder="Paste HTTP/HTTPS/FTP URL or magnet:?xt=urn:..."><button onclick="addAria2()" style="background:#a855f7;color:#fff">🧲 Send to Aria2</button></div><div class="engine-tasks" id="tasks_aria2"></div></div><div class="engine-box" id="other_box" style="display:none;border-color:#64748b"><div class="engine-title"><span style="color:#94a3b8">⚙️ Other Tasks</span></div><div class="engine-tasks" id="tasks_other"></div></div><div id="qr_modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.8);z-index:9999;justify-content:center;align-items:center" onclick="if(event.target===this)this.style.display='none'"><div style="background:#14171f;border:1px solid #334155;border-radius:12px;padding:24px;text-align:center;max-width:340px;width:90%"><div id="qr_title" style="font-weight:700;margin-bottom:12px;color:#00ffcc;word-break:break-all;font-size:13px"></div><img id="qr_img" style="background:#fff;padding:10px;border-radius:8px;width:220px;height:220px"><div style="margin-top:14px;display:flex;gap:8px;justify-content:center"><a id="qr_dl" download="qrcode.png" style="background:#10b981;color:#000;padding:8px 14px;border-radius:6px;text-decoration:none;font-weight:700;font-size:12px">⬇ Save PNG</a><button onclick="document.getElementById('qr_modal').style.display='none'" style="background:#334155;padding:8px 14px;font-size:12px">Close</button></div></div></div><script>
+HTML = r"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Unified 13-Engine Master</title><style>:root{--bg:#0a0c10;--card:#14171f;--text:#e2e8f0;--accent:#00b3ff;--success:#10b981;--danger:#ef4444;--warn:#f59e0b;--purple:#8b5cf6;--ram:#06b6d4;--multi:#f97316;--swarm:#ec4899;--drive:#10b981;--gofile:#ff7675}body{background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;padding:20px;max-width:1240px;margin:auto}h2{border-bottom:2px solid #333;padding-bottom:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}.status-dot{height:12px;width:12px;background:var(--danger);border-radius:50%;display:inline-block;box-shadow:0 0 8px var(--danger);transition:.3s}.engine-box{background:var(--card);padding:20px;border-radius:10px;border:1px solid #2d3748;margin-bottom:20px}.engine-title{font-weight:700;font-size:1.15em;margin-bottom:14px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}.engine-tasks{display:grid;gap:10px;margin-top:14px;border-top:1px dashed #2d3748;padding-top:12px}.engine-tasks:empty{display:none}.input-group{display:flex;gap:10px;margin-bottom:10px;flex-wrap:wrap}input,select,textarea{flex:1;padding:13px;border-radius:8px;border:1px solid #333;background:#000;color:#fff;font-size:15px;outline:none;min-width:140px}button{padding:11px 16px;border-radius:8px;border:none;background:var(--accent);color:#fff;font-weight:700;cursor:pointer;transition:.2s;white-space:nowrap}button:hover{opacity:.85}.monitors{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin-bottom:16px}.monitor-card{background:var(--card);padding:14px;border-radius:8px;text-align:center;border:1px solid #2d3748}.monitor-value{font-size:14px;font-weight:700;margin-top:6px;color:var(--accent);white-space:nowrap}.network-card{grid-column:1 / -1}.guard-bar{background:#111622;border:1px solid #2d3748;border-radius:10px;padding:12px 16px;margin-bottom:16px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}.guard-bar input{flex:none;width:72px;padding:6px 8px;font-size:13px;text-align:center}.fbtn{padding:6px 11px;font-size:12px;background:#1e293b;color:#cbd5e1;border:1px solid #334155}.fbtn.active{background:var(--accent);color:#000;border-color:var(--accent)}.file-card{background:#0b0f17;padding:14px;border-radius:8px;position:relative;border:1px solid #334155}.file-name{font-weight:700;font-size:1em;word-break:break-all;margin-bottom:6px}.file-status{color:var(--warn);font-size:.88em;margin-bottom:6px}progress{width:100%;height:9px;border-radius:5px;margin-bottom:8px;accent-color:var(--success)}.link-box{display:flex;gap:5px;margin-top:8px;align-items:center;background:#000;padding:6px;border-radius:6px;border:1px solid #333}.link-box input{margin:0;flex:1;padding:7px;border:1px solid #555;background:#111;color:#00ffcc;font-family:monospace;font-size:12px}.btn-group{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}.btn-red{background:transparent;border:1px solid var(--danger);color:var(--danger)}.btn-red:hover{background:var(--danger);color:#fff}.zip-item{display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-bottom:1px solid #333;flex-wrap:wrap;gap:8px}.pill{text-decoration:none;color:#fff;padding:6px 12px;border-radius:6px;font-weight:700;font-size:12px;display:inline-flex;align-items:center;gap:5px}</style></head><body><h2><span>🚀 Unified 13-Engine Master</span><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><a class="pill" href="/paste" target="_blank" style="background:linear-gradient(135deg,#06b6d4,#0284c7)">📋 Pastebin</a><a class="pill" href="/player" target="_blank" style="background:linear-gradient(135deg,#ef4444,#b91c1c)">🎬 Player</a><a class="pill" href="/pdf/" target="_blank" style="background:linear-gradient(135deg,#e11d48,#9f1239)">📄 PDF Tools</a><a class="pill" href="/it-tools/" target="_blank" style="background:linear-gradient(135deg,#6366f1,#4338ca)">🧰 IT-Tools</a><a class="pill" href="/telegram" target="_blank" style="background:linear-gradient(135deg,#0ea5e9,#0369a1)">🤖 Telegram</a><a class="pill" href="/feeds" target="_blank" style="background:linear-gradient(135deg,#f97316,#c2410c)">📡 Feeds</a><a class="pill" href="/logs" target="_blank" style="background:linear-gradient(135deg,#475569,#1e293b)">📜 Logs</a><a class="pill" href="/files/" target="_blank" style="background:linear-gradient(135deg,#00b3ff,#0077b6)">📁 Files</a><a class="pill" href="/terminal" target="_blank" style="background:linear-gradient(135deg,#10b981,#059669)">💻 Terminal</a><a class="pill" href="/aria2" target="_blank" style="background:linear-gradient(135deg,#a855f7,#7c3aed)">📥 Aria2</a><a class="pill" href="/vpn-panel" target="_blank" style="background:linear-gradient(135deg,#f59e0b,#d97706)">🛡️ VPN</a><button onclick="lockDash()" class="pill" style="background:#334155;border:1px solid #475569;cursor:pointer">🔒 Lock</button><span style="font-size:13px;color:#888">Port 80 <span class="status-dot" id="dot" style="background:var(--success);box-shadow:0 0 8px var(--success)"></span></span></div></h2><div class="monitors"><div class="monitor-card"><div>CPU Load</div><div class="monitor-value" id="cpu">--</div></div><div class="monitor-card"><div>RAM (Used/Free/Total)</div><div class="monitor-value" id="ram" style="color:var(--ram)">--</div></div><div class="monitor-card"><div>Swap (Used/Free/Total)</div><div class="monitor-value" id="swap" style="color:var(--warn)">--</div></div><div class="monitor-card"><div>Disk (Used/Free/Total)</div><div class="monitor-value" id="disk" style="color:var(--success)">--</div></div><div class="monitor-card network-card"><div>Network Traffic (WAN)</div><div class="monitor-value" id="net" style="color:var(--success)">--</div></div></div><div class="guard-bar" id="guard_bar"><div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span id="guard_badge" style="font-weight:700;font-size:13px;color:var(--success)">🛡️ Space Guards: OK</span><label style="font-size:12px;color:#94a3b8">Min Disk (GB): <input type="number" step="0.5" min="0.5" id="g_disk" value="2"></label><label style="font-size:12px;color:#94a3b8">Min RAM (MB): <input type="number" step="10" min="32" id="g_ram" value="150"></label><label style="font-size:12px;color:#94a3b8">Retain (Days, 0=Keep): <input type="number" step="1" min="0" id="g_ret" value="0"></label><label style="font-size:12px;color:#94a3b8;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="g_pause" checked style="width:auto"> Auto-Pause</label><button onclick="saveGuards()" style="padding:7px 12px;font-size:12px;background:#334155">Save Guards</button></div><div style="display:flex;gap:8px;flex-wrap:wrap"><button onclick="quickClean(false)" style="padding:8px 13px;font-size:12px;background:#10b981;color:#000">🧹 Quick Clean (Cache &amp; Temp)</button><button onclick="if(confirm('Delete finished task files from /downloads as well?')) quickClean(true)" class="btn-red" style="padding:8px 13px;font-size:12px">🗑 Purge Finished Files</button></div></div><div class="guard-bar" id="task_toolbar" style="padding:10px 16px"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong style="font-size:13px;color:#cbd5e1">📋 Engine Tasks Filter:</strong><button class="fbtn active" id="f_all" onclick="setFilter('all')">All (<span id="cnt_all">0</span>)</button><button class="fbtn" id="f_active" onclick="setFilter('active')">⏳ Active (<span id="cnt_active">0</span>)</button><button class="fbtn" id="f_done" onclick="setFilter('done')">✅ Completed (<span id="cnt_done">0</span>)</button><button class="fbtn" id="f_err" onclick="setFilter('err')">❌ Errors (<span id="cnt_err">0</span>)</button></div><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><span style="font-size:12px;color:#64748b">Live tasks display inside their matching engine box below</span><button onclick="clearCompleted()" style="background:#334155;color:#fff;padding:7px 12px;font-size:12px">🧹 Clear Finished</button></div></div><div class="engine-box"><div class="engine-title"><span style="color:var(--purple)">💿 Engine 1: Remote Upload to VPS Disk (Single Connection)</span></div><div class="input-group"><input type="text" id="url_disk" placeholder="Paste link to remote upload sequentially (single connection) to VPS disk..."><button onclick="addFile('disk')" style="background:var(--purple)">Remote Upload (Single)</button></div><div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#94a3b8"><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="disk_autodrv" style="width:auto;min-width:0"> Auto-Mirror to Drive</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="disk_delafter" style="width:auto;min-width:0"> Free Local After Drive Mirror</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="disk_autotg" style="width:auto;min-width:0"> Auto-Send to Telegram</label></div><div class="engine-tasks" id="tasks_e1"></div></div><div class="engine-box"><div class="engine-title"><span style="color:var(--ram)">⚡ Engine 2: Convert Link to Proxy Link (Single Connection)</span></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_ram" placeholder="Paste link to convert into a single-connection VPS proxy stream..."><button onclick="addFile('ram')" style="background:var(--ram);color:#000">Convert to Proxy Link</button></div><div class="engine-tasks" id="tasks_e2"></div></div><div class="engine-box"><div class="engine-title"><span style="color:var(--multi)">🚀 Engine 3: Remote Upload to VPS Disk (Multi Connection)</span></div><div class="input-group"><input type="text" id="url_multi" placeholder="Paste link to remote upload via multi-connection swarm to VPS disk..."><button onclick="addFile('multi')" style="background:var(--multi);color:#000">Remote Upload (Multi)</button></div><div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#94a3b8"><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="multi_autodrv" style="width:auto;min-width:0"> Auto-Mirror to Drive</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="multi_delafter" style="width:auto;min-width:0"> Free Local After Drive Mirror</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="multi_autotg" style="width:auto;min-width:0"> Auto-Send to Telegram</label></div><div class="engine-tasks" id="tasks_e3"></div></div><div class="engine-box"><div class="engine-title"><span style="color:var(--swarm)">🌪️ Engine 4: Convert Link to Proxy Link (Multi Connection)</span></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_swarm" placeholder="Paste link to convert into a multi-connection RAM proxy link..."><button onclick="addFile('swarm')" style="background:var(--swarm);color:#fff">Convert to Multi Proxy</button></div><div class="engine-tasks" id="tasks_e4"></div></div><div class="engine-box" style="border-color:#0ea5e9"><div class="engine-title"><span style="color:#38bdf8">📚 Batch URL Queue (Multi-Link Concurrency Manager)</span></div><textarea id="batch_urls" rows="3" placeholder="Paste multiple URLs (one per line) to queue automatically..." style="width:100%;box-sizing:border-box;font-family:monospace;font-size:13px;margin-bottom:10px"></textarea><div class="input-group"><select id="batch_type"><option value="multi">Engine 3: Remote Upload (Multi)</option><option value="disk">Engine 1: Remote Upload (Single)</option><option value="live">Engine 10: Live Stream -> MKV</option><option value="ram">Engine 2: Proxy Link (Single)</option><option value="swarm">Engine 4: Proxy Link (Multi)</option><option value="drive">Engine 6: Upload to Drive</option><option value="drive_swarm">Engine 6: Swarm Upload to Drive</option></select><select id="batch_conc" style="max-width:190px"><option value="1">1 Concurrent</option><option value="2" selected>2 Concurrent</option><option value="3">3 Concurrent</option><option value="4">4 Concurrent</option><option value="5">5 Concurrent</option></select><button onclick="submitBatch()" style="background:#0ea5e9;color:#000">📥 Queue Batch</button></div><div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#94a3b8"><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="batch_autodrv" style="width:auto;min-width:0"> Auto-Mirror to Drive</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="batch_delafter" style="width:auto;min-width:0"> Free Local After Mirror</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="batch_autotg" style="width:auto;min-width:0"> Auto-Send to Telegram</label></div><div id="batch_msg" style="font-size:12px;color:#10b981;margin-top:8px"></div><div id="batch_summary" style="font-size:12px;color:#94a3b8;margin-top:4px"></div></div><div class="engine-box" style="border-color:#ef4444"><div class="engine-title"><span style="color:#f87171">📺 Engine 10: Live &amp; VOD Stream Downloader (On-the-Fly Growing .MKV)</span></div><div class="input-group"><input type="text" id="url_live" placeholder="Paste .m3u8 (HLS), .mpd (DASH), .m3u, RTMP, RTSP, or video page URL..."><select id="live_qual" style="max-width:150px"><option value="best">Best Quality</option><option value="1080">Max 1080p</option><option value="720">Max 720p</option><option value="480">Max 480p</option><option value="audio">Audio Only</option></select><button onclick="addLiveStream()" style="background:#ef4444;color:#fff">🎬 Stream &amp; Remux to MKV</button></div><div class="input-group" style="margin-bottom:8px"><input type="text" id="live_headers" placeholder="Optional Headers (e.g. Referer: https://... | Cookie: ... | User-Agent: ...)" style="font-size:13px;padding:10px"></div><div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#94a3b8;margin-bottom:6px"><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="live_subs" style="width:auto;min-width:0"> Embed Subtitles</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="live_autodrv" style="width:auto;min-width:0"> Auto-Mirror to Drive</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="live_delafter" style="width:auto;min-width:0"> Free Local After Mirror</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="live_autotg" style="width:auto;min-width:0"> Auto-Send to Telegram</label></div><div style="font-size:12px;color:#94a3b8">Supports HLS/DASH/M3U/RTMP/HTTPS with ffmpeg + streamlink + yt-dlp fallback, Pause/Resume &amp; immediate growing <code>.mkv</code> playback/download. DRM/Widevine streams cannot be decrypted and will report an error.</div><div class="engine-tasks" id="tasks_e10"></div></div><div class="engine-box" style="border-color:#10b981"><div class="engine-title"><span style="color:#10b981">📡 Engine 5: Direct Transfer (P2P RAM &amp; Disk Relay)</span></div><div class="input-group" style="margin-bottom:10px"><div style="flex:1;background:#000;border:1px solid #333;border-radius:8px;padding:5px"><div style="color:#aaa;font-size:11px;padding-left:10px">Box 1: Direct P2P</div><input type="file" id="file_p2p" multiple style="border:none;width:100%;color:#fff;font-size:14px;padding:5px 10px"></div><button onclick="initUpload('p2p')" style="background:#10b981;color:#000">Generate P2P Link</button></div><div class="input-group" style="margin-bottom:10px"><div style="flex:1;background:#000;border:1px solid #333;border-radius:8px;padding:5px"><div style="color:#aaa;font-size:11px;padding-left:10px">Box 2: Disk Buffered</div><input type="file" id="file_disk_relay" multiple style="border:none;width:100%;color:#fff;font-size:14px;padding:5px 10px"></div><button onclick="initUpload('disk_relay')" style="background:#059669;color:#fff">Generate Disk Link</button></div><div class="input-group" style="margin-bottom:12px"><div style="flex:1;background:#000;border:1px solid #333;border-radius:8px;padding:5px"><div style="color:#aaa;font-size:11px;padding-left:10px">Box 3: Direct Folder Upload</div><input type="file" id="file_folder" webkitdirectory directory multiple style="border:none;width:100%;color:#fff;font-size:14px;padding:5px 10px"></div><button onclick="initUpload('folder')" style="background:#047857;color:#fff">Upload Folder</button></div><div style="border-top:1px solid #2d3748;padding-top:12px"><div style="font-size:12px;color:#10b981;font-weight:700;margin-bottom:8px">Box 4: Guest Upload Dropzone Link (Shareable External Drop Portal):</div><div class="input-group" style="margin-bottom:8px"><input type="text" id="drop_lbl" placeholder="Folder Label (e.g. client_docs)" style="padding:10px;font-size:13px"><select id="drop_exp" style="max-width:140px;padding:10px;font-size:13px"><option value="24h">24 Hours</option><option value="1h">1 Hour</option><option value="7d">7 Days</option><option value="never">Never</option></select><input type="number" id="drop_max" value="10" min="1" max="500" placeholder="Max files" style="max-width:110px;padding:10px;font-size:13px"><input type="password" id="drop_pw" placeholder="Optional Password" style="max-width:160px;padding:10px;font-size:13px"><button onclick="createDrop()" style="background:#10b981;color:#000;padding:10px 14px;font-size:13px">🎁 Create Drop Link</button></div><div id="drop_list"></div></div><div class="engine-tasks" id="tasks_e5"></div></div><div class="engine-box" style="border-color:var(--drive)"><div class="engine-title"><span style="color:var(--drive)">☁️ Engine 6: Google One Backend</span> <span class="status-dot" id="drive_dot" style="margin-left:10px"></span></div><div id="drive_auth_panel" style="display:flex;flex-direction:column;gap:10px;margin-bottom:15px"><div class="input-group" style="margin-bottom:0"><input type="text" id="drive_cid" placeholder="🔑 Client ID..."></div><div class="input-group" style="margin-bottom:0"><input type="password" id="drive_csec" placeholder="🔑 Client Secret..."></div><div class="input-group" style="margin-bottom:0"><input type="password" id="drive_rt" placeholder="🔑 Refresh Token..."></div><button onclick="connectDrive()" style="background:#4b5563;color:#fff;width:100%">Save to Server Vault &amp; Connect</button></div><div id="drive_connected_panel" style="display:none;margin-bottom:15px;align-items:center;gap:10px;background:#0d1117;padding:15px;border-radius:8px;border:1px solid var(--success)"><span id="drive_email" style="color:var(--success);font-weight:700;flex:1">✅ Server Vault Active. Connected to Drive.</span><button onclick="disconnectDrive()" class="btn-red">Delete Server Vault Keys</button></div><div class="input-group" style="margin-bottom:10px"><input type="text" id="drive_folder_id" placeholder="Optional: Destination Google Drive Folder Link or ID (leave blank for Root)..."></div><div class="input-group" style="margin-bottom:10px"><input type="text" id="url_drive" placeholder="Box 1: Single-Thread Upload to Drive..."><button onclick="addFile('drive')" style="background:var(--drive);color:#000">Upload (RAM)</button></div><div class="input-group" style="margin-bottom:10px"><input type="text" id="url_drive_swarm" placeholder="Box 2: Multi-Thread Swarm Upload to Drive..."><button onclick="addFile('drive_swarm')" style="background:var(--drive);color:#000">Swarm Upload</button></div><div class="input-group" style="margin-bottom:10px"><input type="text" id="url_drive_zip" placeholder="Box 3: Link to Drive Folder, ZIP, RAR..."><button onclick="listDriveArchive()" style="background:var(--drive);color:#000">Stream Contents</button></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_drive_direct" placeholder="Box 4: Paste Drive Link to Generate Direct Link..."><button onclick="addFile('drive_direct')" style="background:var(--drive);color:#000">Generate Link</button></div><div id="zip_contents" style="margin-top:10px;display:none;background:#0d1117;padding:15px;border-radius:8px;border:1px solid var(--success)"></div><div class="engine-tasks" id="tasks_e6"></div></div><div class="engine-box" style="border-color:var(--gofile)"><div class="engine-title" style="justify-content:space-between"><span style="color:var(--gofile)">📂 Engine 7: Gofile.io VLC Streaming &amp; Downloader <span class="status-dot" id="gofile_dot" style="margin-left:8px"></span></span><button id="gf_proxy_btn" onclick="toggleGofileProxy()" style="padding:6px 11px;font-size:12px;background:#334155">Public Proxy Fallback: OFF</button></div><div id="gofile_auth_panel" style="display:flex;flex-direction:column;gap:10px;margin-bottom:15px"><div class="input-group" style="margin-bottom:0"><input type="password" id="gofile_token" placeholder="🔑 Gofile Account Token..."></div><button onclick="connectGofile()" style="background:#4b5563;color:#fff;width:100%">Save to Server Vault &amp; Connect</button></div><div id="gofile_connected_panel" style="display:none;margin-bottom:15px;align-items:center;gap:10px;background:#0d1117;padding:15px;border-radius:8px;border:1px solid var(--gofile)"><span id="gofile_info" style="color:var(--gofile);font-weight:700;flex:1">✅ Server Vault Active. Connected to Gofile.</span><button onclick="disconnectGofile()" class="btn-red">Delete Token</button></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_gofile" placeholder="Paste Gofile Link (e.g. https://gofile.io/d/xxxxxx or direct link)..."><button onclick="listGofileArchive()" style="background:var(--gofile);color:#000">Stream Contents</button></div><div id="gofile_contents" style="margin-top:10px;display:none;background:#0d1117;padding:15px;border-radius:8px;border:1px solid var(--gofile)"></div><div class="engine-tasks" id="tasks_e7"></div></div><div class="engine-box" style="border-color:#f59e0b"><div class="engine-title"><span style="color:#f59e0b">📦 Engine 8: Archive Extractor</span></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_engine8" placeholder="Paste direct link to ZIP, RAR, 7Z, TAR archive file..."><button onclick="listEngine8Archive()" style="background:#f59e0b;color:#000">Inspect &amp; Extract Archive</button></div><div id="engine8_contents" style="margin-top:10px;display:none;background:#0d1117;padding:15px;border-radius:8px;border:1px solid #f59e0b"></div></div><div class="engine-box" style="border-color:#06b6d4"><div class="engine-title" style="justify-content:space-between"><span style="color:#06b6d4">📋 Engine 9: Private Pastebin &amp; Code Snippet Hub</span><a href="/paste" target="_blank" style="text-decoration:none;background:#06b6d4;color:#000;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:700">Open Full Studio &amp; API Docs ↗</a></div><div class="input-group"><input type="text" id="paste_title" placeholder="Title / Filename (e.g. setup.sh, error.log)..." style="min-width:200px"><select id="paste_lang" style="max-width:150px"><option value="auto">Auto Lang</option><option value="bash">Bash</option><option value="python">Python</option><option value="json">JSON</option><option value="yaml">YAML</option><option value="nginx">Nginx</option><option value="javascript">JS</option><option value="html">HTML</option><option value="sql">SQL</option><option value="markdown">Markdown</option><option value="text">Plain Text</option></select><select id="paste_exp" style="max-width:170px"><option value="7d">Expires: 7 Days</option><option value="1h">Expires: 1 Hour</option><option value="24h">Expires: 24 Hours</option><option value="30d">Expires: 30 Days</option><option value="never">Never Expires</option><option value="burn">🔥 Burn After Reading</option></select><input type="password" id="paste_pw" placeholder="Optional Password..." style="max-width:190px"></div><textarea id="paste_body" rows="4" placeholder="Paste code, logs, configs, or notes here..." style="width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #333;background:#000;color:#00ffcc;font-family:monospace;font-size:13px;resize:vertical;outline:none;margin-bottom:10px"></textarea><div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center"><button onclick="createDashPaste()" style="background:#06b6d4;color:#000">🚀 Create Paste Link</button><input type="file" id="paste_file_in" onchange="loadPasteFile(this)" style="max-width:240px;padding:8px;font-size:12px"><span id="paste_res" style="flex:1"></span></div><div id="dash_pastes" style="margin-top:12px"></div></div><div class="engine-box" style="border-color:#e11d48"><div class="engine-title" style="justify-content:space-between"><span style="color:#fb7185">📄 Engine 11: All-in-One Office PDF Toolkit (Stirling-PDF)</span><a href="/pdf/" target="_blank" style="text-decoration:none;background:#e11d48;color:#fff;padding:8px 14px;border-radius:6px;font-size:13px;font-weight:700">Open Stirling-PDF Studio ↗</a></div><div style="font-size:13px;color:#94a3b8">Private offline-capable PDF suite: Merge, Split, Compress, OCR, Watermark, Sign, Password-Protect, and convert PDF ↔ Word/Images directly inside your VPS without external uploads.</div></div><div class="engine-box" style="border-color:#6366f1"><div class="engine-title" style="justify-content:space-between"><span style="color:#818cf8">🧰 Engine 12: IT-Tools, URL Shortener &amp; Image Compressor</span><div style="display:flex;gap:8px;flex-wrap:wrap"><a href="/it-tools/qrcode-generator" target="_blank" style="text-decoration:none;background:#4f46e5;color:#fff;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:700">📱 QR Generator ↗</a><a href="/it-tools/" target="_blank" style="text-decoration:none;background:#6366f1;color:#fff;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:700">Launch 80+ IT-Tools ↗</a></div></div><div class="input-group"><input type="text" id="sl_url" placeholder="Long URL to shorten (https://...)"><input type="text" id="sl_code" placeholder="Custom slug (optional e.g. invoice)" style="max-width:230px"><button onclick="createShortlink()" style="background:#6366f1;color:#fff">🔗 Shorten Link</button></div><div id="sl_list" style="margin-bottom:14px"></div><div style="border-top:1px solid #2d3748;padding-top:12px"><div style="font-size:12px;color:#94a3b8;font-weight:700;margin-bottom:8px">🖼️ Image Compressor &amp; Format Converter (WEBP / JPEG / PNG):</div><div class="input-group" style="margin-bottom:4px"><input type="file" id="img_in" accept="image/*" style="padding:9px;font-size:13px"><select id="img_fmt" style="max-width:130px"><option value="WEBP">WEBP</option><option value="JPEG">JPEG</option><option value="PNG">PNG</option></select><input type="number" id="img_q" value="80" min="10" max="95" placeholder="Quality" style="max-width:100px"><input type="number" id="img_w" value="0" min="0" placeholder="Max Width (0=keep)" style="max-width:150px"><button onclick="compressImg()" style="background:#8b5cf6;color:#fff">⚡ Compress</button></div><div id="img_res" style="font-size:12px;color:#10b981;margin-top:6px"></div></div></div><div class="engine-box" style="border-color:#ef4444"><div class="engine-title" style="justify-content:space-between"><span style="color:#f87171">🎬 Engine 13: JS Player, M3U Playlist &amp; ffmpeg Media Studio</span><div style="display:flex;gap:8px;flex-wrap:wrap"><a href="/player" target="_blank" style="text-decoration:none;background:#ef4444;color:#fff;padding:7px 14px;border-radius:6px;font-size:12px;font-weight:700">▶ Open JS Player ↗</a><a href="/playlist.m3u" target="_blank" style="text-decoration:none;background:#334155;color:#fff;padding:7px 12px;border-radius:6px;font-size:12px;font-weight:700">⬇ Export .m3u</a><button onclick="copyM3uLink()" style="padding:7px 12px;font-size:12px;background:#0ea5e9;color:#000">📋 Copy M3U Network URL</button></div></div><div style="font-size:13px;color:#94a3b8;margin-bottom:12px">Streams <code>/downloads</code>, Engine 10 growing <code>.mkv</code> streams, active proxy tasks, and mounted Drive/Gofile folders cleanly in JS Player / VLC — plus quick background ffmpeg Remux / Compress / MP3 / Trim tools.</div><div class="input-group" style="margin-bottom:8px"><select id="fx_pick"><option value="">-- Select media file in /downloads (or click Refresh) --</option></select><button onclick="loadFxPicker()" style="background:#334155;padding:9px 12px;font-size:12px">↻ Refresh Files</button><select id="fx_op" style="max-width:210px" onchange="document.getElementById('fx_trim_box').style.display=(this.value==='trim'?'flex':'none')"><option value="remux_mp4">Fast Remux → .mp4</option><option value="compress_tg">Compress 720p for Telegram</option><option value="extract_audio">Extract Audio (.mp3)</option><option value="trim">Trim / Cut Clip</option></select><button onclick="runMediaFx()" style="background:#ef4444;color:#fff">⚡ Run Media Studio</button></div><div id="fx_trim_box" class="input-group" style="display:none;margin-bottom:8px"><input type="text" id="fx_start" value="00:00:00" placeholder="Start HH:MM:SS" style="font-size:13px;padding:9px"><input type="text" id="fx_dur" value="00:01:00" placeholder="Duration HH:MM:SS" style="font-size:13px;padding:9px"></div><div class="engine-tasks" id="tasks_e13"></div></div><div class="engine-box" style="border-color:#a855f7"><div class="engine-title" style="justify-content:space-between"><span style="color:#c084fc">📥 Engine 14: Aria2 Unified Bridge 16 Thread Downloader</span><a href="/aria2" target="_blank" style="text-decoration:none;background:#a855f7;color:#fff;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:700">Open AriaNg Full UI ↗</a></div><div class="input-group" style="margin-bottom:0"><input type="text" id="aria2_url" placeholder="Paste HTTP/HTTPS/FTP URL or magnet:?xt=urn:..."><button onclick="addAria2()" style="background:#a855f7;color:#fff">📥 Send to Aria2</button></div><div class="engine-tasks" id="tasks_aria2"></div></div><div class="engine-box" id="other_box" style="display:none;border-color:#64748b"><div class="engine-title"><span style="color:#94a3b8">⚙️ Other Tasks</span></div><div class="engine-tasks" id="tasks_other"></div></div><div id="qr_modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.8);z-index:9999;justify-content:center;align-items:center" onclick="if(event.target===this)this.style.display='none'"><div style="background:#14171f;border:1px solid #334155;border-radius:12px;padding:24px;text-align:center;max-width:340px;width:90%"><div id="qr_title" style="font-weight:700;margin-bottom:12px;color:#00ffcc;word-break:break-all;font-size:13px"></div><img id="qr_img" style="background:#fff;padding:10px;border-radius:8px;width:220px;height:220px"><div style="margin-top:14px;display:flex;gap:8px;justify-content:center"><a id="qr_dl" download="qrcode.png" style="background:#10b981;color:#000;padding:8px 14px;border-radius:6px;text-decoration:none;font-weight:700;font-size:12px">⬇ Save PNG</a><button onclick="document.getElementById('qr_modal').style.display='none'" style="background:#334155;padding:8px 14px;font-size:12px">Close</button></div></div></div><script>
 const PASTE_KEY_VAL = __PASTE_KEY_DASH__;
 window.taskFilter = "all";
 window._lastFiles = [];
@@ -3826,6 +3828,29 @@ def cleaner():
                         pass
         except Exception:
             pass
+        try:
+            with tg_links_lock:
+                if os.path.exists(TG_LINKS_FILE) and os.path.getsize(TG_LINKS_FILE) > 0:
+                    with open(TG_LINKS_FILE, 'r', encoding='utf-8') as tf:
+                        tlinks = json.load(tf)
+                    changed = False
+                    for tid in list(tlinks.keys()):
+                        rec = tlinks[tid]
+                        if rec.get('expires_at') and now > rec['expires_at']:
+                            fp_t = rec.get('path', '')
+                            if fp_t and os.path.exists(fp_t):
+                                run_cleanup(fp_t)
+                            if fp_t and os.path.exists(fp_t + '.part'):
+                                run_cleanup(fp_t + '.part')
+                            tlinks.pop(tid, None)
+                            changed = True
+                    if changed:
+                        tmp_tl = TG_LINKS_FILE + '.tmp'
+                        with open(tmp_tl, 'w', encoding='utf-8') as tf:
+                            json.dump(tlinks, tf)
+                        os.replace(tmp_tl, TG_LINKS_FILE)
+        except Exception:
+            pass
         gc.collect()
 threading.Thread(target=cleaner, daemon=True).start()
 
@@ -3853,7 +3878,7 @@ def list_files(req_path=''):
         return Response(LOGIN_HTML, mimetype='text/html', headers={'Content-Disposition': 'inline'})
 
     bname = os.path.basename(abs_path)
-    if bname.startswith('.engine_db.json') or bname in ('.pastes', '.guards.json', '.shortlinks.json', '.tg_conf.json', '.drops.json', '.feeds.json') or '/.pastes/' in abs_path.replace('\\', '/') or abs_path == PASTE_DIR:
+    if bname.startswith('.engine_db.json') or bname in ('.pastes', '.guards.json', '.shortlinks.json', '.tg_conf.json', '.drops.json', '.feeds.json', '.tg_links.json') or '/.pastes/' in abs_path.replace('\\', '/') or abs_path == PASTE_DIR:
         return "Access Denied", 403
 
     act_q = request.args.get('action', '')
@@ -3984,7 +4009,7 @@ def list_files(req_path=''):
             return tot
         entries = []
         for item in items:
-            if item.startswith('.engine_db.json') or item in ('.pastes', '.guards.json', '.shortlinks.json', '.tg_conf.json', '.drops.json', '.feeds.json') or item.endswith('.chunks.json'):
+            if item.startswith('.engine_db.json') or item in ('.pastes', '.guards.json', '.shortlinks.json', '.tg_conf.json', '.drops.json', '.feeds.json', '.tg_links.json') or item.endswith('.chunks.json'):
                 continue
             if q_filter and q_filter not in item.lower():
                 continue
@@ -4151,7 +4176,7 @@ def files_zip_selected():
                     if '/.pastes' in rd.replace('\\', '/'):
                         continue
                     for fn in fns:
-                        if fn.startswith('.engine_db.json') or fn.endswith('.chunks.json') or fn in ('.guards.json', '.shortlinks.json', '.tg_conf.json', '.drops.json', '.feeds.json'):
+                        if fn.startswith('.engine_db.json') or fn.endswith('.chunks.json') or fn in ('.guards.json', '.shortlinks.json', '.tg_conf.json', '.drops.json', '.feeds.json', '.tg_links.json'):
                             continue
                         fp_i = os.path.join(rd, fn)
                         zf.write(fp_i, os.path.relpath(fp_i, DL_DIR))
@@ -4885,6 +4910,208 @@ def _collect_media_items():
 def api_m3u_items():
     return jsonify({'items': _collect_media_items()})
 
+_player_probe_cache = collections.OrderedDict()
+_player_sub_cache = collections.OrderedDict()
+_player_cache_lock = threading.Lock()
+_BROWSER_NATIVE_AUDIO = {'aac', 'mp3', 'opus', 'vorbis', 'flac', 'pcm_s16le', 'pcm_u8'}
+
+def _resolve_player_source(raw_url):
+    u = str(raw_url or '').strip()
+    if not u:
+        raise ValueError("Empty media URL")
+    p = urllib.parse.urlparse(u)
+    req_hosts = {'127.0.0.1', 'localhost', (request.host or '').split(':')[0]}
+    is_local_url = (not p.scheme) or (p.hostname in req_hosts)
+    path = p.path or ''
+    if is_local_url and path.startswith('/files/'):
+        rel = urllib.parse.unquote(path[len('/files/'):]).lstrip('/\\')
+        abs_p = os.path.normpath(os.path.join(DL_DIR, rel))
+        if os.path.commonpath([DL_DIR, abs_p]) != DL_DIR or not os.path.isfile(abs_p):
+            raise ValueError("File not found in /downloads")
+        return abs_p, True
+    if is_local_url and path.startswith('/tg_dl/'):
+        segs = path.split('/')
+        tid = re.sub(r'[^a-zA-Z0-9_-]', '', segs[2] if len(segs) > 2 else '')
+        rec = _tg_links_load().get(tid) or {}
+        abs_p = os.path.normpath(str(rec.get('path', '')))
+        if not abs_p or os.path.commonpath([DL_DIR, abs_p]) != DL_DIR or not os.path.isfile(abs_p):
+            raise ValueError("Telegram file not ready or missing")
+        return abs_p, True
+    if is_local_url and path.startswith('/stream/'):
+        segs = path.split('/')
+        fid = segs[2] if len(segs) > 2 else ''
+        with db_lock:
+            row = dict(db.get(fid) or {})
+        fp = row.get('path', '')
+        if fp and os.path.isfile(fp) and os.path.getsize(fp) > 0 and row.get('type') not in ('ram', 'swarm', 'drive', 'drive_swarm', 'drive_direct', 'p2p'):
+            return fp, True
+        return f"http://127.0.0.1:8080{path}" + (f"?{p.query}" if p.query else ''), False
+    if is_local_url and path.startswith('/'):
+        return f"http://127.0.0.1:8080{path}" + (f"?{p.query}" if p.query else ''), False
+    ok, err = _is_safe_public_url(u, allow_stream_schemes=True)
+    if not ok:
+        raise ValueError(f"Blocked unsafe URL: {err}")
+    return u, False
+
+@app.route('/api/player/probe')
+def api_player_probe():
+    raw_u = request.args.get('url', '').strip()
+    try:
+        src, is_local = _resolve_player_source(raw_u)
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    ck = src
+    if is_local:
+        try:
+            st = os.stat(src)
+            ck = f"{src}:{st.st_size}:{int(st.st_mtime)}"
+        except Exception:
+            pass
+    with _player_cache_lock:
+        if ck in _player_probe_cache:
+            return jsonify(_player_probe_cache[ck])
+    try:
+        cmd = ['ffprobe', '-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams']
+        if not is_local and src.startswith(('http://', 'https://')):
+            cmd += ['-rw_timeout', '15000000']
+        cmd.append(src)
+        out = subprocess.check_output(cmd, timeout=22, stderr=subprocess.DEVNULL).decode('utf-8', 'ignore')
+        info = json.loads(out or '{}')
+        fmt = info.get('format') or {}
+        dur = float(fmt.get('duration') or 0)
+        videos, audios, subs = [], [], []
+        a_ord, s_ord = 0, 0
+        text_sub_codecs = {'subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text', 'text'}
+        for st in info.get('streams') or []:
+            ctype = st.get('codec_type')
+            cname = str(st.get('codec_name') or 'unknown').lower()
+            tags = st.get('tags') or {}
+            lang = str(tags.get('language') or tags.get('LANGUAGE') or '').strip()
+            title = str(tags.get('title') or tags.get('handler_name') or '').strip()
+            if ctype == 'video' and cname not in ('mjpeg', 'png', 'webp'):
+                pix = str(st.get('pix_fmt') or '')
+                hdr = ('10' in pix or 'bt2020' in str(st.get('color_primaries') or '').lower() or 'smpte2084' in str(st.get('color_transfer') or '').lower())
+                videos.append({
+                    'v_idx': len(videos), 'codec': cname,
+                    'width': int(st.get('width') or 0), 'height': int(st.get('height') or 0),
+                    'pix_fmt': pix, 'hdr': hdr, 'profile': str(st.get('profile') or '')
+                })
+            elif ctype == 'audio':
+                ch = int(st.get('channels') or 2)
+                layout = str(st.get('channel_layout') or f"{ch}ch")
+                native = cname in _BROWSER_NATIVE_AUDIO
+                audios.append({
+                    'a_idx': a_ord, 'codec': cname, 'channels': ch, 'layout': layout,
+                    'lang': lang or f"Track {a_ord + 1}", 'title': title,
+                    'profile': str(st.get('profile') or ''), 'browser_native': native
+                })
+                a_ord += 1
+            elif ctype == 'subtitle':
+                is_txt = cname in text_sub_codecs
+                subs.append({
+                    's_idx': s_ord, 'codec': cname, 'lang': lang or f"Sub {s_ord + 1}",
+                    'title': title, 'text_based': is_txt
+                })
+                s_ord += 1
+        res_obj = {
+            'success': True, 'duration': dur, 'format': str(fmt.get('format_name') or ''),
+            'size': int(fmt.get('size') or 0), 'is_local': is_local,
+            'videos': videos, 'audios': audios, 'subtitles': subs
+        }
+        with _player_cache_lock:
+            _player_probe_cache[ck] = res_obj
+            while len(_player_probe_cache) > 64:
+                _player_probe_cache.popitem(last=False)
+        return jsonify(res_obj)
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+@app.route('/api/player/sub')
+def api_player_sub():
+    raw_u = request.args.get('url', '').strip()
+    try:
+        s_idx = max(0, int(request.args.get('s_idx', 0)))
+        src, is_local = _resolve_player_source(raw_u)
+    except Exception as e:
+        return str(e), 400
+    ck = f"{src}|s{s_idx}"
+    with _player_cache_lock:
+        if ck in _player_sub_cache:
+            return Response(_player_sub_cache[ck], mimetype='text/vtt; charset=utf-8')
+    try:
+        cmd = ['ffmpeg', '-v', 'error', '-nostdin']
+        if not is_local and src.startswith(('http://', 'https://')):
+            cmd += ['-rw_timeout', '15000000']
+        cmd += ['-i', src, '-map', f'0:s:{s_idx}', '-f', 'webvtt', 'pipe:1']
+        vtt = subprocess.check_output(cmd, timeout=90, stderr=subprocess.PIPE).decode('utf-8', 'replace')
+        with _player_cache_lock:
+            _player_sub_cache[ck] = vtt
+            while len(_player_sub_cache) > 48:
+                _player_sub_cache.popitem(last=False)
+        return Response(vtt, mimetype='text/vtt; charset=utf-8')
+    except subprocess.CalledProcessError as e:
+        return f"Subtitle extract failed (possibly image-based PGS/VobSub): {e.stderr.decode('utf-8', 'ignore')[:200]}", 415
+    except Exception as e:
+        return str(e), 500
+
+@app.route('/api/player/stream')
+def api_player_stream():
+    raw_u = request.args.get('url', '').strip()
+    try:
+        a_idx = max(0, int(request.args.get('a_idx', 0)))
+        start_t = max(0.0, float(request.args.get('t', 0) or 0))
+        amode = request.args.get('amode', 'copy').lower()
+        vmode = request.args.get('vmode', 'copy').lower()
+        vcodec_hint = request.args.get('vcodec', '').lower()
+        src, is_local = _resolve_player_source(raw_u)
+    except Exception as e:
+        return str(e), 400
+
+    cmd = ['ffmpeg', '-v', 'error', '-nostdin', '-fflags', '+genpts']
+    if start_t > 0:
+        cmd += ['-ss', f'{start_t:.3f}']
+    if not is_local and src.startswith(('http://', 'https://')):
+        cmd += ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '4', '-rw_timeout', '15000000']
+    cmd += ['-i', src, '-map', '0:v:0?', '-map', f'0:a:{a_idx}?']
+
+    if vmode == 'h264':
+        cmd += ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '22', '-pix_fmt', 'yuv420p']
+    else:
+        cmd += ['-c:v', 'copy']
+        if vcodec_hint in ('hevc', 'h265'):
+            cmd += ['-tag:v', 'hvc1']
+
+    if amode == 'aac':
+        cmd += ['-c:a', 'aac', '-b:a', '256k', '-ac', '2', '-af', 'aresample=async=1:first_pts=0']
+    else:
+        cmd += ['-c:a', 'copy']
+
+    cmd += ['-sn', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1']
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+
+    def _gen():
+        try:
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                if proc.poll() is None:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+
+    return Response(stream_with_context(_gen()), mimetype='video/mp4', headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
+
 @app.route('/playlist.m3u')
 def playlist_m3u():
     if not (_is_dash_authed() or _is_paste_authed()):
@@ -4897,7 +5124,297 @@ def playlist_m3u():
         lines.append(u if u.startswith('http') else base + u)
     return Response('\n'.join(lines) + '\n', mimetype='audio/x-mpegurl', headers={'Content-Disposition': 'attachment; filename="vps_media_playlist.m3u"'})
 
-PLAYER_HTML = r"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Engine 13 — JS Player & M3U Studio</title><style>:root{--bg:#0a0c10;--card:#14171f;--text:#e2e8f0;--accent:#ef4444;--cyan:#06b6d4}body{background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;margin:0;padding:18px;max-width:1300px;margin:auto}h2{display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #2d3748;padding-bottom:10px;flex-wrap:wrap;gap:10px}.layout{display:grid;grid-template-columns:2fr 1fr;gap:18px}@media(max-width:900px){.layout{grid-template-columns:1fr}}.panel{background:var(--card);border:1px solid #2d3748;border-radius:10px;padding:16px}video{width:100%;max-height:70vh;background:#000;border-radius:8px;outline:none}.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}input,select{flex:1;padding:10px;border-radius:6px;border:1px solid #334155;background:#000;color:#fff;font-size:13px;outline:none}button,a.btn{padding:9px 13px;border:none;border-radius:6px;font-weight:700;font-size:12px;cursor:pointer;text-decoration:none;background:#334155;color:#fff}button:hover,a.btn:hover{opacity:.85}.item{padding:10px;border-bottom:1px solid #1e293b;cursor:pointer;border-radius:6px;margin-bottom:4px}.item:hover{background:#1e293b}.item.active{background:#311519;border-left:3px solid var(--accent)}.list{max-height:66vh;overflow-y:auto;margin-top:10px}</style><script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js"></script></head><body><h2><span>🎬 Engine 13: JS Player &amp; M3U Studio</span><div style="display:flex;gap:8px;flex-wrap:wrap"><a class="btn" href="/playlist.m3u" style="background:#ef4444">⬇ Export .m3u</a><a class="btn" href="/">↩ Dashboard</a></div></h2><div class="layout"><div class="panel"><div id="now_title" style="font-weight:700;margin-bottom:10px;color:#06b6d4">Select any file from the playlist or paste a stream URL...</div><video id="vid" controls playsinline preload="metadata"></video><div class="row"><input type="text" id="custom_url" placeholder="Paste .mp4, .mkv, .m3u8, /stream/... URL to play..."><button onclick="playCustom()" style="background:#ef4444">▶ Load</button></div><div class="row"><label style="font-size:12px;color:#94a3b8">Speed: <select id="spd" onchange="document.getElementById('vid').playbackRate=parseFloat(this.value)" style="flex:none;width:72px"><option>0.5</option><option>1</option><option>1.25</option><option>1.5</option><option>2</option></select></label><select id="hls_q" onchange="if(hlsObj)hlsObj.currentLevel=parseInt(this.value)" style="display:none;max-width:130px"></select><select id="hls_a" onchange="if(hlsObj)hlsObj.audioTrack=parseInt(this.value)" style="display:none;max-width:140px"></select><label style="font-size:12px;color:#94a3b8;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="auto_next" checked style="flex:none;width:auto"> Auto-Next</label><button onclick="document.getElementById('vid').requestPictureInPicture().catch(()=>{})">📺 PiP</button><button onclick="copyCur()" style="background:#0ea5e9;color:#000">📋 Copy URL</button><button onclick="openVlc()" style="background:#f97316;color:#000">🔶 VLC</button></div><div class="row"><span style="font-size:12px;color:#94a3b8">Load Subtitle (.srt / .vtt):</span><input type="file" id="sub_in" accept=".srt,.vtt" onchange="loadSubFile(this)" style="padding:6px;font-size:12px"></div></div><div class="panel"><div style="display:flex;justify-content:space-between;align-items:center"><strong style="font-size:14px">📺 Server M3U Library</strong><button onclick="loadList()" style="padding:6px 10px">🔄 Refresh</button></div><div class="row"><select id="src_filter" onchange="renderList()"><option value="ALL">All Sources</option><option value="Downloads">Downloads</option><option value="Tasks">Active/Live Tasks</option><option value="Mounted">Mounted Drive / Gofile</option></select><input type="text" id="q" placeholder="Filter..." oninput="renderList()"></div><div class="list" id="plist">Loading...</div></div></div><script>let ITEMS=[];let FILTERED=[];let CUR_IDX=-1;let CUR_URL="";let hlsObj=null;function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}function playItem(u,t,idx){if(hlsObj){hlsObj.destroy();hlsObj=null}document.getElementById("hls_q").style.display="none";document.getElementById("hls_a").style.display="none";CUR_IDX=typeof idx==="number"?idx:-1;CUR_URL=u.startsWith("http")?u:(window.location.origin+u);document.getElementById("now_title").innerText="▶ "+(t||CUR_URL);document.getElementById("custom_url").value=CUR_URL;const v=document.getElementById("vid");if(CUR_URL.toLowerCase().includes(".m3u8")&&window.Hls&&Hls.isSupported()){hlsObj=new Hls();hlsObj.loadSource(CUR_URL);hlsObj.attachMedia(v);hlsObj.on(Hls.Events.MANIFEST_PARSED,(ev,data)=>{if(data.levels&&data.levels.length>1){let q=document.getElementById("hls_q");q.innerHTML='<option value="-1">Auto Quality</option>'+data.levels.map((lv,i)=>`<option value="${i}">${lv.height||i}p</option>`).join("");q.style.display="inline-block"}v.play().catch(()=>{})});hlsObj.on(Hls.Events.AUDIO_TRACKS_UPDATED,(ev,data)=>{if(data.audioTracks&&data.audioTracks.length>1){let a=document.getElementById("hls_a");a.innerHTML=data.audioTracks.map((tr,i)=>`<option value="${i}">${esc(tr.name||tr.lang||('Audio '+i))}</option>`).join("");a.style.display="inline-block"}})}else{v.src=CUR_URL;v.play().catch(()=>{})}renderList()}function loadSubFile(inp){let f=inp.files[0];if(!f)return;let r=new FileReader();r.onload=()=>{let txt=r.result;if(f.name.toLowerCase().endsWith(".srt")){txt="WEBVTT\n\n"+txt.replace(/\r/g,"").replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g,"$1.$2")}let blob=new Blob([txt],{type:"text/vtt"});let v=document.getElementById("vid");[...v.querySelectorAll("track")].forEach(tr=>tr.remove());let tr=document.createElement("track");tr.kind="subtitles";tr.label=f.name;tr.default=true;tr.src=URL.createObjectURL(blob);v.appendChild(tr);if(v.textTracks[0])v.textTracks[0].mode="showing"};r.readAsText(f);inp.value=""}document.getElementById("vid").addEventListener("ended",()=>{if(document.getElementById("auto_next").checked&&CUR_IDX>=0&&CUR_IDX+1<FILTERED.length){let nxt=FILTERED[CUR_IDX+1];playItem(nxt.url,nxt.title,CUR_IDX+1)}});function playCustom(){let u=document.getElementById("custom_url").value.trim();if(u)playItem(u,"Custom Stream",-1)}function copyCur(){if(!CUR_URL)return;navigator.clipboard.writeText(CUR_URL).then(()=>alert("Copied Stream URL!"))}function openVlc(){if(!CUR_URL)return;window.location.href="vlc://"+CUR_URL}function renderList(){let sf=document.getElementById("src_filter").value,q=document.getElementById("q").value.toLowerCase();let el=document.getElementById("plist");FILTERED=ITEMS.filter(x=>(sf==="ALL"||x.source===sf)&&x.title.toLowerCase().includes(q));if(!FILTERED.length){el.innerHTML='<div style="color:#64748b;padding:12px">No playable items found.</div>';return}el.innerHTML=FILTERED.map((x,idx)=>{let act=(CUR_URL&&CUR_URL.endsWith(x.url))?" active":"";return `<div class="item${act}" onclick="playItem('${esc(x.url)}','${esc(x.title)}',${idx})"><div style="font-size:13px;font-weight:700;word-break:break-all">${esc(x.title)}</div><div style="font-size:11px;color:#94a3b8">${esc(x.source)} ${x.size?'| '+(x.size/1048576).toFixed(1)+' MB':''}</div></div>`}).join("")}async function loadList(){let r=await fetch("/api/m3u_items");let d=await r.json();ITEMS=d.items||[];renderList()}const qp=new URLSearchParams(window.location.search);if(qp.get("play"))playItem(qp.get("play"),qp.get("title")||"Stream",-1);loadList();</script></body></html>"""
+PLAYER_HTML = r"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Engine 13 — Smart Multi-Audio &amp; 4K JS Player</title><style>:root{--bg:#0a0c10;--card:#14171f;--text:#e2e8f0;--accent:#ef4444;--cyan:#06b6d4}body{background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;margin:0;padding:18px;max-width:1360px;margin:auto}h2{display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #2d3748;padding-bottom:10px;flex-wrap:wrap;gap:10px}.layout{display:grid;grid-template-columns:2.1fr 1fr;gap:18px}@media(max-width:960px){.layout{grid-template-columns:1fr}}.panel{background:var(--card);border:1px solid #2d3748;border-radius:10px;padding:16px}video{width:100%;max-height:70vh;background:#000;border-radius:8px;outline:none}.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}input,select{flex:1;padding:9px 10px;border-radius:6px;border:1px solid #334155;background:#000;color:#fff;font-size:13px;outline:none}button,a.btn{padding:9px 12px;border:none;border-radius:6px;font-weight:700;font-size:12px;cursor:pointer;text-decoration:none;background:#334155;color:#fff;white-space:nowrap}button:hover,a.btn:hover{opacity:.85}.item{padding:10px;border-bottom:1px solid #1e293b;cursor:pointer;border-radius:6px;margin-bottom:4px}.item:hover{background:#1e293b}.item.active{background:#311519;border-left:3px solid var(--accent)}.list{max-height:66vh;overflow-y:auto;margin-top:10px}.badge-bar{background:#0b1220;border:1px solid #1e293b;border-radius:8px;padding:8px 12px;margin-top:8px;font-size:12px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;align-items:center}.seek-row{display:flex;align-items:center;gap:10px;margin-top:10px;background:#0d1117;padding:8px 12px;border-radius:8px;border:1px solid #2d3748}.seek-row input[type=range]{flex:1;padding:0;accent-color:#ef4444;cursor:pointer}.trk-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}@media(max-width:650px){.trk-grid{grid-template-columns:1fr}}.trk-box{background:#0d1117;border:1px solid #2d3748;border-radius:8px;padding:8px 10px}.trk-lbl{font-size:11px;color:#94a3b8;font-weight:700;margin-bottom:4px;display:block}</style><script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js"></script></head><body><h2><span>🎬 Engine 13: Smart 4K Multi-Audio JS Player</span><div style="display:flex;gap:8px;flex-wrap:wrap"><a class="btn" href="/playlist.m3u" style="background:#ef4444">⬇ Export .m3u</a><a class="btn" href="/">↩ Dashboard</a></div></h2><div class="layout"><div class="panel"><div id="now_title" style="font-weight:700;margin-bottom:10px;color:#06b6d4;word-break:break-all">Select any file from the playlist or paste a stream URL...</div><video id="vid" controls playsinline preload="metadata"></video><div class="seek-row" id="seek_wrap" style="display:none"><button onclick="jumpRel(-30)" style="padding:5px 8px">⏪ 30s</button><button onclick="jumpRel(-10)" style="padding:5px 8px">◀ 10s</button><input type="range" id="seek_bar" min="0" max="100" value="0" step="1" onchange="seekTo(parseFloat(this.value))"><span id="time_lbl" style="font-family:monospace;font-size:12px;color:#00ffcc;min-width:115px;text-align:right">00:00 / 00:00</span><button onclick="jumpRel(10)" style="padding:5px 8px">10s ▶</button><button onclick="jumpRel(30)" style="padding:5px 8px">30s ⏩</button></div><div class="badge-bar"><span id="play_mode" style="color:#10b981;font-weight:700">⚡ Ready</span><span id="media_meta" style="color:#94a3b8"></span></div><div class="trk-grid"><div class="trk-box"><span class="trk-lbl">🔊 Audio Track Selection:</span><select id="aud_sel" onchange="onAudioChange()" style="width:100%"><option value="0">Default Audio</option></select></div><div class="trk-box"><span class="trk-lbl">💬 Subtitle Track (Embedded ESub / External):</span><select id="sub_sel" onchange="onSubChange()" style="width:100%"><option value="off">Subtitles: Off</option></select></div></div><div class="row"><input type="text" id="custom_url" placeholder="Paste .mkv, .mp4, .m3u8, /files/..., /stream/... URL..."><button onclick="playCustom()" style="background:#ef4444">▶ Load</button></div><div class="row"><label style="font-size:12px;color:#94a3b8">Speed: <select id="spd" onchange="document.getElementById('vid').playbackRate=parseFloat(this.value)" style="flex:none;width:72px"><option>0.5</option><option value="1" selected>1x</option><option>1.25</option><option>1.5</option><option>2</option></select></label><select id="hls_q" onchange="if(hlsObj)hlsObj.currentLevel=parseInt(this.value)" style="display:none;max-width:130px"></select><button onclick="toggleAudioFix()" id="btn_afix" style="background:#0ea5e9;color:#000" title="Only converts audio to AAC on-the-fly if audio is silent or Atmos/EAC3/DTS">🔊 Audio Fix: Auto</button><button onclick="toggleVideoFix()" id="btn_vfix" style="background:#334155" title="Force H.264 video transcode only if browser shows black screen on HEVC">🎞 Video: Copy</button><label style="font-size:12px;color:#94a3b8;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="auto_next" checked style="flex:none;width:auto"> Auto-Next</label><button onclick="document.getElementById('vid').requestPictureInPicture().catch(()=>{})">📺 PiP</button><button onclick="copyCur()" style="background:#0ea5e9;color:#000">📋 Copy URL</button><button onclick="openVlc()" style="background:#f97316;color:#000">🔶 VLC</button></div><div class="row"><span style="font-size:12px;color:#94a3b8">External Subtitle (.srt / .vtt):</span><input type="file" id="sub_in" accept=".srt,.vtt" onchange="loadSubFile(this)" style="padding:6px;font-size:12px"></div></div><div class="panel"><div style="display:flex;justify-content:space-between;align-items:center"><strong style="font-size:14px">📺 Server M3U Library</strong><button onclick="loadList()" style="padding:6px 10px">🔄 Refresh</button></div><div class="row"><select id="src_filter" onchange="renderList()"><option value="ALL">All Sources</option><option value="Downloads">Downloads</option><option value="Tasks">Active/Live Tasks</option><option value="Mounted">Mounted Drive / Gofile</option></select><input type="text" id="q" placeholder="Filter..." oninput="renderList()"></div><div class="list" id="plist">Loading...</div></div></div><script>
+let ITEMS=[], FILTERED=[], CUR_IDX=-1, CUR_URL="", hlsObj=null;
+let PROBE=null, STREAM_OFFSET=0, USING_PIPE=false, FORCE_AUDIO_AAC=false, FORCE_H264=false;
+let SILENT_TIMER=null, EXT_VTT_RAW="";
+const vid = document.getElementById("vid");
+
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function fmtTime(sec){sec=Math.max(0,Math.floor(sec||0));let h=Math.floor(sec/3600),m=Math.floor((sec%3600)/60),s=sec%60;return (h>0?String(h).padStart(2,'0')+':':'')+String(m).padStart(2,'0')+':'+String(s).padStart(2,'0')}
+function curAbsTime(){return STREAM_OFFSET + (isFinite(vid.currentTime)?vid.currentTime:0)}
+function updateModeUi(){
+  let b1=document.getElementById("btn_afix"), b2=document.getElementById("btn_vfix");
+  b1.innerText = FORCE_AUDIO_AAC ? "🔊 Audio Fix: ON (AAC)" : "🔊 Audio Fix: Auto";
+  b1.style.background = FORCE_AUDIO_AAC ? "#f59e0b" : "#0ea5e9";
+  b2.innerText = FORCE_H264 ? "🎞 Video: H.264" : "🎞 Video: Copy";
+  b2.style.background = FORCE_H264 ? "#f59e0b" : "#334155";
+}
+function toggleAudioFix(){FORCE_AUDIO_AAC=!FORCE_AUDIO_AAC; updateModeUi(); startPlayback(curAbsTime());}
+function toggleVideoFix(){FORCE_H264=!FORCE_H264; updateModeUi(); startPlayback(curAbsTime());}
+
+function parseTsSec(ts){
+  let p=ts.trim().replace(',','.').split(':').map(parseFloat);
+  if(p.length===3) return p[0]*3600+p[1]*60+p[2];
+  if(p.length===2) return p[0]*60+p[1];
+  return p[0]||0;
+}
+function fmtVttTs(sec){
+  sec=Math.max(0,sec);
+  let h=Math.floor(sec/3600), m=Math.floor((sec%3600)/60), s=Math.floor(sec%60), ms=Math.round((sec%1)*1000);
+  return String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')+':'+String(s).padStart(2,'0')+'.'+String(ms).padStart(3,'0');
+}
+function shiftVttText(vtt, offsetSec){
+  if(!offsetSec || offsetSec<=0) return vtt;
+  return vtt.replace(/(\d{2}:?\d{2}:\d{2}[.,]\d{3})\s*-->\s*(\d{2}:?\d{2}:\d{2}[.,]\d{3})/g,(m,a,b)=>{
+    let s1=parseTsSec(a)-offsetSec, s2=parseTsSec(b)-offsetSec;
+    if(s2<=0) return "00:00:00.000 --> 00:00:00.001";
+    return fmtVttTs(Math.max(0,s1))+" --> "+fmtVttTs(Math.max(0.05,s2));
+  });
+}
+function attachVttBlob(vttText, label){
+  [...vid.querySelectorAll("track")].forEach(tr=>tr.remove());
+  let shifted = shiftVttText(vttText, STREAM_OFFSET);
+  let blob = new Blob([shifted], {type:"text/vtt"});
+  let tr = document.createElement("track");
+  tr.kind="subtitles"; tr.label=label||"Subtitles"; tr.default=true;
+  tr.src=URL.createObjectURL(blob);
+  vid.appendChild(tr);
+  setTimeout(()=>{if(vid.textTracks[0])vid.textTracks[0].mode="showing"}, 80);
+}
+
+async function applySelectedSub(){
+  let sel = document.getElementById("sub_sel").value;
+  [...vid.querySelectorAll("track")].forEach(tr=>tr.remove());
+  if(sel==="off") return;
+  if(sel==="ext" && EXT_VTT_RAW){ attachVttBlob(EXT_VTT_RAW, "External Sub"); return; }
+  if(sel.startsWith("hls:") && hlsObj){ hlsObj.subtitleTrack=parseInt(sel.split(":")[1]); return; }
+  if(sel.startsWith("emb:")){
+    let sIdx = parseInt(sel.split(":")[1]);
+    let optTxt = document.getElementById("sub_sel").selectedOptions[0]?.textContent || ("Sub "+sIdx);
+    try{
+      let r = await fetch("/api/player/sub?url="+encodeURIComponent(CUR_URL)+"&s_idx="+sIdx);
+      if(!r.ok){ document.getElementById("play_mode").innerText += " (Subtitle is bitmap/PGS)"; return; }
+      let vtt = await r.text();
+      attachVttBlob(vtt, optTxt);
+    }catch(e){}
+  }
+}
+function onSubChange(){ applySelectedSub(); }
+function onAudioChange(){
+  let val = document.getElementById("aud_sel").value;
+  if(hlsObj && val.startsWith("hls:")){ hlsObj.audioTrack=parseInt(val.split(":")[1]); return; }
+  startPlayback(curAbsTime());
+}
+
+function seekTo(targetSec){
+  if(!isFinite(targetSec)) return;
+  if(!USING_PIPE && vid.duration && isFinite(vid.duration)){
+    vid.currentTime = targetSec;
+  } else {
+    startPlayback(targetSec);
+  }
+}
+function jumpRel(delta){
+  let dur = (PROBE && PROBE.duration) ? PROBE.duration : (vid.duration||0);
+  let tgt = Math.max(0, Math.min(dur||999999, curAbsTime() + delta));
+  seekTo(tgt);
+}
+
+function scheduleSilentWatcher(){
+  clearTimeout(SILENT_TIMER);
+  if(USING_PIPE && FORCE_AUDIO_AAC) return;
+  SILENT_TIMER = setTimeout(()=>{
+    if(vid.paused) return;
+    let hasAudStreams = PROBE && PROBE.audios && PROBE.audios.length > 0;
+    let decAud = (typeof vid.webkitAudioDecodedByteCount === "number") ? vid.webkitAudioDecodedByteCount : -1;
+    let noNativeTracks = (vid.audioTracks && vid.audioTracks.length === 0);
+    if(hasAudStreams && (decAud === 0 || noNativeTracks)){
+      console.warn("Silent audio detected — switching automatically to On-The-Fly AAC transcoding");
+      FORCE_AUDIO_AAC = true;
+      updateModeUi();
+      startPlayback(curAbsTime());
+    }
+  }, 2200);
+}
+
+function startPlayback(offsetSec){
+  clearTimeout(SILENT_TIMER);
+  STREAM_OFFSET = Math.max(0, offsetSec || 0);
+  if(hlsObj){ hlsObj.destroy(); hlsObj=null; }
+  let pm = document.getElementById("play_mode");
+  let lurl = CUR_URL.toLowerCase();
+  if(lurl.includes(".m3u8") && window.Hls && Hls.isSupported()){
+    USING_PIPE = false;
+    STREAM_OFFSET = 0;
+    pm.innerText = "⚡ Direct HLS Stream (No Transcoding)";
+    pm.style.color = "#10b981";
+    hlsObj = new Hls();
+    hlsObj.loadSource(CUR_URL);
+    hlsObj.attachMedia(vid);
+    hlsObj.on(Hls.Events.MANIFEST_PARSED,(ev,data)=>{
+      if(data.levels && data.levels.length>1){
+        let q=document.getElementById("hls_q");
+        q.innerHTML='<option value="-1">Auto Quality</option>'+data.levels.map((lv,i)=>`<option value="${i}">${lv.height||i}p</option>`).join("");
+        q.style.display="inline-block";
+      }
+      vid.play().catch(()=>{});
+    });
+    hlsObj.on(Hls.Events.AUDIO_TRACKS_UPDATED,(ev,data)=>{
+      if(data.audioTracks && data.audioTracks.length){
+        document.getElementById("aud_sel").innerHTML=data.audioTracks.map((tr,i)=>`<option value="hls:${i}">${esc(tr.name||tr.lang||('Audio '+(i+1)))}</option>`).join("");
+      }
+    });
+    hlsObj.on(Hls.Events.SUBTITLE_TRACKS_UPDATED,(ev,data)=>{
+      if(data.subtitleTracks && data.subtitleTracks.length){
+        let h='<option value="off">Subtitles: Off</option>'+data.subtitleTracks.map((tr,i)=>`<option value="hls:${i}">${esc(tr.name||tr.lang||('HLS Sub '+(i+1)))}</option>`).join("");
+        if(EXT_VTT_RAW) h+='<option value="ext">External Loaded Sub</option>';
+        document.getElementById("sub_sel").innerHTML=h;
+      }
+    });
+    return;
+  }
+
+  let audios = (PROBE && PROBE.audios) ? PROBE.audios : [];
+  let videos = (PROBE && PROBE.videos) ? PROBE.videos : [];
+  let aIdx = Math.max(0, parseInt(document.getElementById("aud_sel").value || "0") || 0);
+  let selAud = audios[aIdx] || audios[0] || null;
+  let v0 = videos[0] || null;
+
+  let isMkvOrTs = /\.(mkv|avi|ts|m2ts|flv|wmv)(\?|$)/i.test(CUR_URL);
+  let needAudioTranscode = FORCE_AUDIO_AAC || (selAud ? !selAud.browser_native : false);
+  let needVideoTranscode = FORCE_H264;
+  let needPipe = isMkvOrTs || (audios.length > 1) || needAudioTranscode || needVideoTranscode || (STREAM_OFFSET > 0 && USING_PIPE);
+
+  if(!needPipe){
+    USING_PIPE = false;
+    STREAM_OFFSET = 0;
+    pm.innerText = "⚡ Direct Play (0% Transcoding)";
+    pm.style.color = "#10b981";
+    vid.src = CUR_URL;
+    if(offsetSec > 0) vid.addEventListener("loadedmetadata", ()=>{try{vid.currentTime=offsetSec}catch(_){}}, {once:true});
+    vid.play().catch(()=>{});
+  } else {
+    USING_PIPE = true;
+    let amode = needAudioTranscode ? "aac" : "copy";
+    let vmode = needVideoTranscode ? "h264" : "copy";
+    let vcodec = v0 ? v0.codec : "";
+    let pipeUrl = "/api/player/stream?url="+encodeURIComponent(CUR_URL)+"&a_idx="+aIdx+"&amode="+amode+"&vmode="+vmode+"&vcodec="+encodeURIComponent(vcodec)+"&t="+STREAM_OFFSET.toFixed(2);
+    if(vmode==="copy" && amode==="copy"){
+      pm.innerText = "🔄 Direct Remux (Video Copy + Audio Copy · 0% Transcoding)";
+      pm.style.color = "#06b6d4";
+    } else if(vmode==="copy" && amode==="aac"){
+      let ac = selAud ? selAud.codec.toUpperCase() : "Multi-Audio";
+      pm.innerText = `🔊 On-The-Fly Audio Transcode (${ac} → AAC · Video 4K Untouched Copy)`;
+      pm.style.color = "#f59e0b";
+    } else {
+      pm.innerText = "🎞 Compatibility Transcode (H.264 + AAC On-The-Fly)";
+      pm.style.color = "#ef4444";
+    }
+    vid.src = pipeUrl;
+    vid.play().catch(()=>{});
+  }
+  applySelectedSub();
+}
+
+async function playItem(u, t, idx){
+  clearTimeout(SILENT_TIMER);
+  FORCE_AUDIO_AAC = false; FORCE_H264 = false; USING_PIPE = false; STREAM_OFFSET = 0; PROBE = null;
+  updateModeUi();
+  document.getElementById("hls_q").style.display="none";
+  CUR_IDX = typeof idx==="number" ? idx : -1;
+  CUR_URL = u.startsWith("http") ? u : (window.location.origin + u);
+  document.getElementById("now_title").innerText = "▶ " + (t || CUR_URL);
+  document.getElementById("custom_url").value = CUR_URL;
+  document.getElementById("play_mode").innerText = "🔍 Inspecting video, audio tracks & subtitles (ffprobe)...";
+  document.getElementById("play_mode").style.color = "#38bdf8";
+  document.getElementById("media_meta").innerText = "";
+  document.getElementById("seek_wrap").style.display = "none";
+
+  renderList();
+  if(!CUR_URL.toLowerCase().includes(".m3u8")){
+    try{
+      let r = await fetch("/api/player/probe?url="+encodeURIComponent(CUR_URL));
+      if(r.ok){
+        let d = await r.json();
+        if(d.success){
+          PROBE = d;
+          let v0 = d.videos && d.videos[0];
+          if(v0){
+            document.getElementById("media_meta").innerText = `${v0.width}x${v0.height} ${v0.codec.toUpperCase()}${v0.hdr?' HDR':''} | ${d.audios.length} Audio | ${d.subtitles.length} Sub`;
+          }
+          if(d.audios && d.audios.length){
+            document.getElementById("aud_sel").innerHTML = d.audios.map(a=>{
+              let tag = a.browser_native ? "Direct Copy" : "Auto AAC";
+              let lbl = `Audio ${a.a_idx+1}: ${a.lang}${a.title?' - '+a.title:''} [${a.codec.toUpperCase()} ${a.layout} · ${tag}]`;
+              return `<option value="${a.a_idx}">${esc(lbl)}</option>`;
+            }).join("");
+          } else {
+            document.getElementById("aud_sel").innerHTML = '<option value="0">No Audio Stream</option>';
+          }
+          let sh = '<option value="off">Subtitles: Off</option>';
+          let firstTxtSub = "";
+          if(d.subtitles && d.subtitles.length){
+            d.subtitles.forEach(s=>{
+              let kind = s.text_based ? s.codec.toUpperCase() : (s.codec.toUpperCase()+" bitmap");
+              let lbl = `Sub ${s.s_idx+1}: ${s.lang}${s.title?' - '+s.title:''} [${kind}]`;
+              let val = s.text_based ? `emb:${s.s_idx}` : `bmp:${s.s_idx}`;
+              if(s.text_based && !firstTxtSub) firstTxtSub = val;
+              sh += `<option value="${val}"${s.text_based?'':' disabled'}>${esc(lbl)}</option>`;
+            });
+          }
+          if(EXT_VTT_RAW) sh += '<option value="ext">External Loaded Sub</option>';
+          document.getElementById("sub_sel").innerHTML = sh;
+          if(firstTxtSub) document.getElementById("sub_sel").value = firstTxtSub;
+          if(d.duration > 0){
+            document.getElementById("seek_bar").max = Math.floor(d.duration);
+            document.getElementById("seek_wrap").style.display = "flex";
+          }
+        }
+      }
+    }catch(e){}
+  }
+  startPlayback(0);
+}
+
+vid.addEventListener("playing", ()=>{ scheduleSilentWatcher(); });
+vid.addEventListener("loadeddata", ()=>{
+  if(PROBE && PROBE.videos && PROBE.videos.length > 0 && vid.videoWidth === 0 && !FORCE_H264){
+    FORCE_H264 = true; FORCE_AUDIO_AAC = true; updateModeUi(); startPlayback(curAbsTime());
+  }
+});
+vid.addEventListener("error", ()=>{
+  if(!CUR_URL) return;
+  if(!USING_PIPE){
+    FORCE_AUDIO_AAC = true; updateModeUi(); startPlayback(curAbsTime());
+  } else if(!FORCE_H264){
+    FORCE_H264 = true; FORCE_AUDIO_AAC = true; updateModeUi(); startPlayback(curAbsTime());
+  }
+});
+vid.addEventListener("timeupdate", ()=>{
+  let dur = (PROBE && PROBE.duration) ? PROBE.duration : (vid.duration || 0);
+  if(dur > 0){
+    document.getElementById("seek_wrap").style.display = "flex";
+    let sb = document.getElementById("seek_bar");
+    if(parseFloat(sb.max) !== Math.floor(dur)) sb.max = Math.floor(dur);
+    let cur = curAbsTime();
+    sb.value = Math.min(dur, cur);
+    document.getElementById("time_lbl").innerText = fmtTime(cur) + " / " + fmtTime(dur);
+  }
+});
+vid.addEventListener("ended",()=>{if(document.getElementById("auto_next").checked&&CUR_IDX>=0&&CUR_IDX+1<FILTERED.length){let nxt=FILTERED[CUR_IDX+1];playItem(nxt.url,nxt.title,CUR_IDX+1)}});
+
+function loadSubFile(inp){
+  let f=inp.files[0]; if(!f)return;
+  let r=new FileReader();
+  r.onload=()=>{
+    let txt=r.result;
+    if(f.name.toLowerCase().endsWith(".srt")) txt="WEBVTT\n\n"+txt.replace(/\r/g,"").replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g,"$1.$2");
+    EXT_VTT_RAW = txt;
+    let ss = document.getElementById("sub_sel");
+    if(![...ss.options].some(o=>o.value==="ext")) ss.innerHTML += `<option value="ext">External: ${esc(f.name)}</option>`;
+    ss.value = "ext";
+    attachVttBlob(EXT_VTT_RAW, f.name);
+  };
+  r.readAsText(f); inp.value="";
+}
+function playCustom(){let u=document.getElementById("custom_url").value.trim();if(u)playItem(u,"Custom Stream",-1)}
+function copyCur(){if(!CUR_URL)return;navigator.clipboard.writeText(CUR_URL).then(()=>alert("Copied Stream URL!"))}
+function openVlc(){if(!CUR_URL)return;window.location.href="vlc://"+CUR_URL}
+function renderList(){let sf=document.getElementById("src_filter").value,q=document.getElementById("q").value.toLowerCase();let el=document.getElementById("plist");FILTERED=ITEMS.filter(x=>(sf==="ALL"||x.source===sf)&&x.title.toLowerCase().includes(q));if(!FILTERED.length){el.innerHTML='<div style="color:#64748b;padding:12px">No playable items found.</div>';return}el.innerHTML=FILTERED.map((x,idx)=>{let act=(CUR_URL&&CUR_URL.endsWith(x.url))?" active":"";return `<div class="item${act}" onclick="playItem('${esc(x.url)}','${esc(x.title)}',${idx})"><div style="font-size:13px;font-weight:700;word-break:break-all">${esc(x.title)}</div><div style="font-size:11px;color:#94a3b8">${esc(x.source)} ${x.size?'| '+(x.size/1048576).toFixed(1)+' MB':''}</div></div>`}).join("")}
+async function loadList(){let r=await fetch("/api/m3u_items");let d=await r.json();ITEMS=d.items||[];renderList()}
+const qp=new URLSearchParams(window.location.search);if(qp.get("play"))playItem(qp.get("play"),qp.get("title")||"Stream",-1);loadList();
+</script></body></html>"""
 
 @app.route('/player')
 def player_page():
@@ -4928,13 +5445,167 @@ def _get_public_base(conf=None):
                 pass
     return f"http://{_tg_cached_ip}" if _tg_cached_ip else "http://127.0.0.1"
 
+def _tg_vps_ip_base(conf=None):
+    global _tg_cached_ip
+    if not _tg_cached_ip:
+        _get_public_base(conf)
+    if _tg_cached_ip:
+        return f"http://{_tg_cached_ip}"
+    return _get_public_base(conf)
+
+def _tg_links_load():
+    try:
+        with tg_links_lock:
+            if os.path.exists(TG_LINKS_FILE) and os.path.getsize(TG_LINKS_FILE) > 0:
+                with open(TG_LINKS_FILE, 'r', encoding='utf-8') as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    return d
+    except Exception:
+        pass
+    return {}
+
+def _tg_links_save(data):
+    with tg_links_lock:
+        tmp = TG_LINKS_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, TG_LINKS_FILE)
+
+def _tg_fmt_remaining(expires_at):
+    rem = int((expires_at or 0) - time.time())
+    if rem <= 0:
+        return 'Expired'
+    days = rem // 86400
+    hrs = (rem % 86400) // 3600
+    mins = (rem % 3600) // 60
+    if days > 0:
+        return f"{days}d {hrs}h"
+    if hrs > 0:
+        return f"{hrs}h {mins}m"
+    return f"{max(1, mins)}m"
+
 _tg_bot_usernames = {}
 _tg_menu_synced = set()
+_tg_mt_cancelled = set()
+_tg_mt_loop = None
+_tg_mt_client = None
+_tg_mt_sig = None
+_tg_mt_lock = threading.Lock()
+
+def _ensure_mt_loop():
+    global _tg_mt_loop
+    import asyncio
+    with _tg_mt_lock:
+        if _tg_mt_loop is None:
+            loop = asyncio.new_event_loop()
+            def _run():
+                asyncio.set_event_loop(loop)
+                loop.run_forever()
+            threading.Thread(target=_run, daemon=True).start()
+            _tg_mt_loop = loop
+    return _tg_mt_loop
+
+def _tg_mt_download_file(tid, api_id, api_hash, bot_token, chat_id, msg_id, tmp_path, out_path):
+    import asyncio
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+
+    loop = _ensure_mt_loop()
+
+    async def _do():
+        global _tg_mt_client, _tg_mt_sig
+        c = _tg_load_conf()
+        sig = (int(api_id), str(api_hash), str(bot_token))
+        if _tg_mt_client is None or _tg_mt_sig != sig:
+            if _tg_mt_client is not None:
+                try:
+                    await _tg_mt_client.disconnect()
+                except Exception:
+                    pass
+            sess_str = str(c.get('mt_session') or '')
+            _tg_mt_client = TelegramClient(StringSession(sess_str), int(api_id), str(api_hash))
+            _tg_mt_sig = sig
+        if not _tg_mt_client.is_connected():
+            await _tg_mt_client.connect()
+        if not await _tg_mt_client.is_user_authorized():
+            await _tg_mt_client.start(bot_token=str(bot_token))
+            c2 = _tg_load_conf()
+            c2['mt_session'] = _tg_mt_client.session.save()
+            try:
+                _tg_save_conf(c2)
+            except Exception:
+                pass
+        msg_obj = await _tg_mt_client.get_messages(int(chat_id), ids=int(msg_id))
+        if not msg_obj or not msg_obj.media:
+            raise Exception("Telegram message/media not found for MTProto download")
+
+        last_upd = [0.0]
+        def _prog(cur, tot):
+            if tid in _tg_mt_cancelled:
+                raise asyncio.CancelledError("Cancelled by user")
+            now = time.time()
+            if now - last_upd[0] >= 0.6 or cur == tot:
+                last_upd[0] = now
+                with tg_links_lock:
+                    d = _tg_links_load()
+                    if tid in d:
+                        d[tid]['down'] = int(cur)
+                        if tot:
+                            d[tid]['size'] = int(tot)
+                        _tg_links_save(d)
+
+        await _tg_mt_client.download_media(msg_obj, file=tmp_path, progress_callback=_prog)
+
+    fut = asyncio.run_coroutine_threadsafe(_do(), loop)
+    fut.result(timeout=43200)
+    os.replace(tmp_path, out_path)
+
+@app.route('/tg_dl/<tid>')
+@app.route('/tg_dl/<tid>/<path:fname>')
+def serve_tg_dl(tid, fname=''):
+    tid = re.sub(r'[^a-zA-Z0-9_-]', '', tid)
+    links = _tg_links_load()
+    rec = links.get(tid)
+    if not rec:
+        return Response("<h3>404 — Telegram file link not found or expired.</h3>", status=404, mimetype='text/html')
+    exp = float(rec.get('expires_at', 0) or 0)
+    if exp and time.time() > exp:
+        fp_del = rec.get('path', '')
+        if fp_del and os.path.exists(fp_del):
+            run_cleanup(fp_del)
+        with tg_links_lock:
+            links2 = _tg_links_load()
+            links2.pop(tid, None)
+            _tg_links_save(links2)
+        return Response("<h3>410 Gone — This 7-day Telegram VPS link has expired and was auto-deleted.</h3>", status=410, mimetype='text/html')
+    st = str(rec.get('status', ''))
+    if st.startswith('Downloading'):
+        pct = (rec.get('down', 0) * 100.0 / rec['size']) if rec.get('size', 0) > 0 else 0.0
+        rem = _tg_fmt_remaining(exp)
+        html_wait = f"<!DOCTYPE html><html><head><meta http-equiv='refresh' content='3'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Preparing File...</title><style>body{{background:#0a0c10;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0}}.box{{background:#14171f;border:1px solid #334155;border-radius:12px;padding:28px;max-width:440px;width:90%;text-align:center}}</style></head><body><div class='box'><h3>📥 Preparing Telegram File on VPS...</h3><p>{html_lib.escape(rec.get('name','file'))}</p><p style='color:#0ea5e9;font-weight:700'>{pct:.1f}% ({fmt_bytes(rec.get('down',0))} / {fmt_bytes(rec.get('size',0))})</p><p style='font-size:12px;color:#94a3b8'>Expires in {rem} · Auto-refreshing every 3s...</p></div></body></html>"
+        return Response(html_wait, status=202, mimetype='text/html')
+    if st.startswith('Error'):
+        return Response(f"<h3>500 — {html_lib.escape(st)}</h3>", status=500, mimetype='text/html')
+    abs_p = os.path.normpath(str(rec.get('path', '')))
+    if os.path.commonpath([DL_DIR, abs_p]) != DL_DIR or not os.path.isfile(abs_p):
+        return Response("<h3>404 — File missing on VPS disk.</h3>", status=404, mimetype='text/html')
+    rel_norm = os.path.relpath(abs_p, DL_DIR).replace('\\', '/')
+    is_inline = request.args.get('inline') == '1'
+    resp = Response(status=200)
+    resp.headers['X-Accel-Redirect'] = f'/downloads_internal/{urllib.parse.quote(rel_norm)}'
+    resp.headers['Content-Type'] = mimetypes.guess_type(abs_p)[0] or ('video/x-matroska' if abs_p.lower().endswith('.mkv') else 'application/octet-stream')
+    disp_mode = 'inline' if is_inline else 'attachment'
+    dl_name = rec.get('name') or os.path.basename(abs_p)
+    resp.headers['Content-Disposition'] = f'{disp_mode}; filename="{urllib.parse.quote(dl_name)}"'
+    resp.headers['X-Expires-In'] = _tg_fmt_remaining(exp)
+    return resp
 
 def _tg_load_conf():
     default = {
         'enabled': True, 'bot_token': '', 'chat_id': '', 'public_base_url': '',
         'default_engine': 'multi', 'max_upload_mb': 45, 'bot_username': '', 'pair_code': '',
+        'api_id': '', 'api_hash': '', 'mt_session': '',
         'alerts': {'downloads': True, 'low_disk': True, 'vpn': True, 'boot': True}
     }
     try:
@@ -5001,11 +5672,14 @@ def _tg_sync_menu(tok):
             {'command': 'start', 'description': 'Welcome & quick setup'},
             {'command': 'status', 'description': 'VPS CPU, RAM, Disk, VPN & active tasks'},
             {'command': 'files', 'description': 'Recent /downloads files & links'},
-            {'command': 'e1', 'description': 'Engine 1: Remote Upload (Single)'},
-            {'command': 'e3', 'description': 'Engine 3: Remote Upload (Multi)'},
-            {'command': 'e6', 'description': 'Engine 6: Google Drive Upload'},
-            {'command': 'e10', 'description': 'Engine 10: Live/HLS/DASH -> MKV'},
-            {'command': 'aria2', 'description': 'Aria2 16-Thread / Magnet download'},
+            {'command': 'e1', 'description': '1: Engine 1 Remote Upload (Single)'},
+            {'command': 'e2', 'description': '2: Engine 2 Proxy Link (Single)'},
+            {'command': 'e3', 'description': '3: Engine 3 Remote Upload (Multi)'},
+            {'command': 'e4', 'description': '4: Engine 4 Proxy Link (Multi)'},
+            {'command': 'e6', 'description': '5/6: Engine 6 Google Drive Upload'},
+            {'command': 'e10', 'description': '7: Engine 10 Live/HLS/DASH -> MKV'},
+            {'command': 'e14', 'description': '8: Engine 14 Aria2 16-Thread'},
+            {'command': 'cancel', 'description': 'Cancel all running tasks & delete half-way files'},
             {'command': 'paste', 'description': 'Create Private Paste snippet'},
             {'command': 'dl', 'description': 'Get file in chat (<=45MB) or direct link'},
             {'command': 'clean', 'description': 'Clean RAM cache & check disk'},
@@ -5156,7 +5830,7 @@ def _tg_live_progress_loop(token, chat_id, msg_id, tid, is_aria2=False):
                         rel = os.path.relpath(fpath, DL_DIR).replace('\\', '/')
                         rel_url = f"{base}/files/{urllib.parse.quote(rel)}?sig={_file_sig(rel)}"
                     txt = (
-                        f"✅ [Aria2] Completed!\n"
+                        f"✅ [E14 Aria2] Completed!\n"
                         f"📄 {name} ({fmt_bytes(tot or done)})\n"
                         + (f"⬇ Download: {rel_url}\n" if rel_url else "")
                         + f"🎬 Player: {base}/player"
@@ -5165,10 +5839,10 @@ def _tg_live_progress_loop(token, chat_id, msg_id, tid, is_aria2=False):
                     break
                 if st in ('error', 'removed'):
                     err = t.get('errorMessage', '') or st
-                    _tg_api(token, 'editMessageText', {'chat_id': chat_id, 'message_id': msg_id, 'text': f"❌ [Aria2] {st}: {err}", 'disable_web_page_preview': True})
+                    _tg_api(token, 'editMessageText', {'chat_id': chat_id, 'message_id': msg_id, 'text': f"❌ [E14 Aria2] {st}: {err}", 'disable_web_page_preview': True})
                     break
                 txt = (
-                    f"🧲 [Aria2 16-Thr] {st.title()}\n"
+                    f"📥 [E14 Aria2 16-Thr] {st.title()}\n"
                     f"📄 {name}\n"
                     f"[{_tg_bar(pct)}] {pct:.1f}%\n"
                     f"📦 {fmt_bytes(done)} / {fmt_bytes(tot) if tot else '?'} | ⚡ {spd_bps / 1048576:.2f} MB/s | ⏱ {eta}"
@@ -5264,7 +5938,7 @@ def _tg_launch_engine(token, chat_id, url, eng, edit_msg_id=None):
             return
         try:
             gid = _aria2_rpc('aria2.addUri', [[url]])
-            txt = f"🧲 Started [ARIA2 16-Thr]\nGID: {gid}\n⏳ Waiting for progress..."
+            txt = f"📥 Started [Engine 14: Aria2 16-Thr]\nGID: {gid}\n⏳ Waiting for progress..."
             if edit_msg_id:
                 _tg_api(token, 'editMessageText', {'chat_id': chat_id, 'message_id': edit_msg_id, 'text': txt})
                 mid = edit_msg_id
@@ -5274,7 +5948,7 @@ def _tg_launch_engine(token, chat_id, url, eng, edit_msg_id=None):
             if mid:
                 threading.Thread(target=_tg_live_progress_loop, args=(token, chat_id, mid, gid, True), daemon=True).start()
         except Exception as e:
-            err = f"❌ Aria2 start error: {e}"
+            err = f"❌ Engine 14 Aria2 start error: {e}"
             if edit_msg_id:
                 _tg_api(token, 'editMessageText', {'chat_id': chat_id, 'message_id': edit_msg_id, 'text': err})
             else:
@@ -5333,24 +6007,113 @@ def _tg_prompt_engine_picker(token, chat_id, url):
     kb = {'inline_keyboard': [
         [{'text': '1️⃣ E1 Disk Single', 'callback_data': f'tg_pick:{pid}:disk'}, {'text': '2️⃣ E2 Proxy Single', 'callback_data': f'tg_pick:{pid}:ram'}],
         [{'text': '3️⃣ E3 Disk Multi', 'callback_data': f'tg_pick:{pid}:multi'}, {'text': '4️⃣ E4 Proxy Multi', 'callback_data': f'tg_pick:{pid}:swarm'}],
-        [{'text': '6️⃣ E6 GDrive Direct', 'callback_data': f'tg_pick:{pid}:drive'}, {'text': '⚡ E6 Drive Swarm', 'callback_data': f'tg_pick:{pid}:drive_swarm'}],
-        [{'text': '📺 E10 Live MKV', 'callback_data': f'tg_pick:{pid}:live'}, {'text': '🧲 Aria2 16-Thr', 'callback_data': f'tg_pick:{pid}:aria2'}],
-        [{'text': '❌ Cancel', 'callback_data': f'tg_pick:{pid}:cancel'}]
+        [{'text': '5️⃣ E6 GDrive Direct', 'callback_data': f'tg_pick:{pid}:drive'}, {'text': '6️⃣ E6 Drive Swarm', 'callback_data': f'tg_pick:{pid}:drive_swarm'}],
+        [{'text': '7️⃣ E10 Live MKV', 'callback_data': f'tg_pick:{pid}:live'}, {'text': '8️⃣ E14 Aria2 16-Thr', 'callback_data': f'tg_pick:{pid}:aria2'}],
+        [{'text': '❌ Cancel Prompt', 'callback_data': f'tg_pick:{pid}:cancel'}]
     ]}
     if url.startswith('magnet:'):
         kb = {'inline_keyboard': [
-            [{'text': '🧲 Start Aria2 16-Thr Download', 'callback_data': f'tg_pick:{pid}:aria2'}],
-            [{'text': '❌ Cancel', 'callback_data': f'tg_pick:{pid}:cancel'}]
+            [{'text': '8️⃣ Start E14: Aria2 16-Thr Downloader', 'callback_data': f'tg_pick:{pid}:aria2'}],
+            [{'text': '❌ Cancel Prompt', 'callback_data': f'tg_pick:{pid}:cancel'}]
         ]}
     _tg_api(token, 'sendMessage', {
         'chat_id': chat_id,
-        'text': f"🔗 Link received:\n{url[:240]}\n\nChoose where to upload/stream (tap a button or reply 1, 2, 3, 4, 6, 6s, 10, aria2, cancel):",
+        'text': (
+            f"🔗 Link received:\n{url[:240]}\n\n"
+            f"Tap a button or reply 1–8:\n"
+            f"1=E1 Disk | 2=E2 Proxy | 3=E3 Multi | 4=E4 Swarm\n"
+            f"5=E6 Drive | 6=E6 Swarm | 7=E10 Live | 8=E14 Aria2"
+        ),
         'reply_markup': kb,
         'disable_web_page_preview': True
     })
 
+def _tg_create_quick_drop(label='tg_large'):
+    now = time.time()
+    drops = _load_drops()
+    tok = uuid.uuid4().hex[:10]
+    sub = re.sub(r'[^a-zA-Z0-9._-]', '_', label)[:40] or f"drop_{tok}"
+    os.makedirs(os.path.join(DL_DIR, sub), exist_ok=True)
+    drops[tok] = {'token': tok, 'label': label, 'subdir': sub, 'pw_hash': '', 'created_at': now, 'expires_at': now + 7 * 86400, 'max_files': 20, 'count': 0}
+    _save_drops(drops)
+    return tok
+
+def _tg_cancel_all_tasks():
+    cancelled_eng = 0
+    cancelled_aria = 0
+    deleted_files = 0
+    with batch_lock:
+        cleared_batch = len(batch_queue)
+        batch_queue.clear()
+    pending_stops = []
+    with db_lock:
+        for fid, v in list(db.items()):
+            st = str(v.get('status', ''))
+            if not st.startswith('Completed') and st != 'Stopped':
+                pending_stops.append((fid, v.get('path', '')))
+    for fid, ptd in pending_stops:
+        try:
+            had_file = bool(ptd and os.path.exists(ptd))
+            action(fid, 'stop')
+            cancelled_eng += 1
+            if had_file and not os.path.exists(ptd):
+                deleted_files += 1
+            if ptd:
+                for sfx in ('.part', '.ytdl', '.temp', '.chunks.json'):
+                    if os.path.exists(ptd + sfx):
+                        run_cleanup(ptd + sfx)
+                        deleted_files += 1
+        except Exception:
+            pass
+    try:
+        act = _aria2_rpc('aria2.tellActive') or []
+        wait = _aria2_rpc('aria2.tellWaiting', [0, 50]) or []
+        stop = [t for t in (_aria2_rpc('aria2.tellStopped', [0, 50]) or []) if t.get('status') in ('paused', 'error', 'waiting')]
+        for t in act + wait + stop:
+            gid = t.get('gid', '')
+            files = t.get('files') or [{}]
+            fpath = files[0].get('path', '')
+            try:
+                if t.get('status') in ('active', 'waiting', 'paused'):
+                    _aria2_rpc('aria2.forceRemove', [gid])
+                    cancelled_aria += 1
+            except Exception:
+                pass
+            try:
+                _aria2_rpc('aria2.removeDownloadResult', [gid])
+            except Exception:
+                pass
+            if fpath and os.path.abspath(fpath).startswith(DL_DIR + os.sep):
+                for fp_cand in (fpath, fpath + '.aria2'):
+                    if os.path.exists(fp_cand):
+                        run_cleanup(fp_cand)
+                        deleted_files += 1
+    except Exception:
+        pass
+    try:
+        with tg_links_lock:
+            tlinks = _tg_links_load()
+            chg = False
+            for tid, rec in list(tlinks.items()):
+                if str(rec.get('status', '')).startswith('Downloading'):
+                    _tg_mt_cancelled.add(tid)
+                    fp_t = rec.get('path', '')
+                    for fc in (fp_t, fp_t + '.part'):
+                        if fc and os.path.exists(fc):
+                            run_cleanup(fc)
+                            deleted_files += 1
+                    tlinks.pop(tid, None)
+                    cancelled_eng += 1
+                    chg = True
+            if chg:
+                _tg_links_save(tlinks)
+    except Exception:
+        pass
+    return cancelled_eng, cancelled_aria, cleared_batch, deleted_files
+
 def _tg_handle_incoming_media(token, chat_id, msg):
-    base = _get_public_base()
+    conf = _tg_load_conf()
+    vps_base = _tg_vps_ip_base(conf)
     fobj = None
     orig_name = ''
     if msg.get('document'):
@@ -5362,38 +6125,173 @@ def _tg_handle_incoming_media(token, chat_id, msg):
     elif msg.get('audio'):
         fobj = msg['audio']
         orig_name = fobj.get('file_name') or f"tg_audio_{int(time.time())}.mp3"
+    elif msg.get('voice'):
+        fobj = msg['voice']
+        orig_name = f"tg_voice_{int(time.time())}.ogg"
+    elif msg.get('video_note'):
+        fobj = msg['video_note']
+        orig_name = f"tg_videonote_{int(time.time())}.mp4"
+    elif msg.get('animation'):
+        fobj = msg['animation']
+        orig_name = fobj.get('file_name') or f"tg_anim_{int(time.time())}.mp4"
     elif msg.get('photo'):
         fobj = msg['photo'][-1]
         orig_name = f"tg_photo_{int(time.time())}.jpg"
     if not fobj or not fobj.get('file_id'):
         return
     fsize = int(fobj.get('file_size', 0) or 0)
-    if fsize > 20 * 1024 * 1024:
-        _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': f"⚠️ Telegram Bot API limits incoming files to 20 MB ({fsize / 1048576:.1f} MB received).\nUpload larger files directly at:\n{base}/files/", 'disable_web_page_preview': True})
-        return
+    safe_base = re.sub(r'[^a-zA-Z0-9._-]', '_', os.path.basename(orig_name)) or 'tg_file.bin'
+    tid = uuid.uuid4().hex[:12]
+    out_name = f"tg_{tid[:6]}_{safe_base}"
+    out_path = os.path.join(DL_DIR, out_name)
+    now = time.time()
+    expires_at = now + 7 * 86400
+    exp_utc = time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(expires_at))
+    dl_url = f"{vps_base}/tg_dl/{tid}/{urllib.parse.quote(safe_base)}"
+
     gs = get_guard_state()
     if gs['low_disk']:
         _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': f"⚠️ Blocked by Low Disk Guard ({gs['disk_free_gb']} GB free)"})
         return
-    safe_base = re.sub(r'[^a-zA-Z0-9._-]', '_', os.path.basename(orig_name)) or 'tg_file.bin'
-    out_name = f"tg_{uuid.uuid4().hex[:4]}_{safe_base}"
-    out_path = os.path.join(DL_DIR, out_name)
+
+    if fsize > 20 * 1024 * 1024:
+        api_id = str(conf.get('api_id') or os.environ.get('TG_API_ID') or '').strip()
+        api_hash = str(conf.get('api_hash') or os.environ.get('TG_API_HASH') or '').strip()
+        msg_id = msg.get('message_id')
+        if not (api_id.isdigit() and api_hash and msg_id):
+            dtok = _tg_create_quick_drop('tg_large')
+            drop_url = f"{vps_base}/drop/{dtok}"
+            _tg_api(token, 'sendMessage', {
+                'chat_id': chat_id,
+                'text': (
+                    f"⚠️ File is {fsize / 1048576:.1f} MB (>20 MB standard Bot API limit).\n\n"
+                    f"🔓 Unlock Direct VPS IP Links for up to 2 GB Telegram files:\n"
+                    f"1. Get free API_ID & API_HASH at https://my.telegram.org\n"
+                    f"2. Reply here: /mtproto <API_ID> <API_HASH>\n"
+                    f"3. Forward/resend this file -> I'll generate its 7-day Direct VPS Link!\n\n"
+                    f"📤 Instant 7-Day Upload Link (No size limit):\n{drop_url}"
+                ),
+                'disable_web_page_preview': True
+            })
+            return
+        with tg_links_lock:
+            tlinks = _tg_links_load()
+            tlinks[tid] = {
+                'id': tid, 'name': safe_base, 'path': out_path, 'size': fsize,
+                'down': 0, 'created_at': now, 'expires_at': expires_at, 'status': 'Downloading...'
+            }
+            _tg_links_save(tlinks)
+        res = _tg_api(token, 'sendMessage', {
+            'chat_id': chat_id,
+            'text': f"📥 Fetching >20MB Telegram file via MTProto...\n📄 {orig_name} ({fmt_bytes(fsize)})\n🔗 Link (ready shortly): {dl_url}\n⏳ Expiry: 7d 0h (Valid 1 week until {exp_utc})",
+            'disable_web_page_preview': True
+        })
+        stat_mid = (res.get('result') or {}).get('message_id')
+        done_ev = threading.Event()
+        tmp_path = out_path + '.part'
+
+        def _mt_prog_updater():
+            last_txt = ''
+            last_d = 0
+            last_t = time.time()
+            while not done_ev.wait(3.0):
+                try:
+                    rec = _tg_links_load().get(tid) or {}
+                    down = int(rec.get('down', 0) or 0)
+                    tot = int(rec.get('size', fsize) or fsize)
+                    now_t = time.time()
+                    dt = max(0.5, now_t - last_t)
+                    spd = max(0.0, (down - last_d) / dt)
+                    last_d, last_t = down, now_t
+                    pct = (down * 100.0 / tot) if tot > 0 else 0.0
+                    eta = _tg_fmt_eta(max(0, tot - down), spd)
+                    nt = (
+                        f"📥 Streaming Telegram File to VPS...\n"
+                        f"📄 {orig_name}\n"
+                        f"[{_tg_bar(pct)}] {pct:.1f}%\n"
+                        f"📦 {fmt_bytes(down)} / {fmt_bytes(tot)} | ⚡ {spd / 1048576:.2f} MB/s | ⏱ {eta}\n"
+                        f"⏳ Expiry: {_tg_fmt_remaining(expires_at)} (Valid 7 days)"
+                    )
+                    if stat_mid and nt != last_txt:
+                        _tg_api(token, 'editMessageText', {'chat_id': chat_id, 'message_id': stat_mid, 'text': nt, 'disable_web_page_preview': True})
+                        last_txt = nt
+                except Exception:
+                    pass
+
+        threading.Thread(target=_mt_prog_updater, daemon=True).start()
+        try:
+            _tg_mt_download_file(tid, api_id, api_hash, token, chat_id, msg_id, tmp_path, out_path)
+            sz = os.path.getsize(out_path)
+            with tg_links_lock:
+                tlinks = _tg_links_load()
+                if tid in tlinks:
+                    tlinks[tid]['status'] = 'Ready'
+                    tlinks[tid]['size'] = sz
+                    tlinks[tid]['down'] = sz
+                    _tg_links_save(tlinks)
+            done_ev.set()
+            _log_event(f"Telegram MTProto file saved (7d link): {out_name} ({fmt_bytes(sz)})")
+            fin_txt = (
+                f"✅ Direct VPS Download Link Ready!\n"
+                f"📄 {orig_name} ({fmt_bytes(sz)})\n"
+                f"⬇ Direct Link (VPS IP): {dl_url}\n"
+                f"▶ Player/Preview: {dl_url}?inline=1\n"
+                f"⏳ Link Expiry: {_tg_fmt_remaining(expires_at)} remaining (Valid 7 days · auto-deletes {exp_utc})"
+            )
+            if stat_mid:
+                _tg_api(token, 'editMessageText', {'chat_id': chat_id, 'message_id': stat_mid, 'text': fin_txt, 'disable_web_page_preview': True})
+            else:
+                _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': fin_txt, 'disable_web_page_preview': True})
+        except Exception as e:
+            done_ev.set()
+            for fc in (tmp_path, out_path):
+                if os.path.exists(fc):
+                    run_cleanup(fc)
+            with tg_links_lock:
+                tlinks = _tg_links_load()
+                tlinks.pop(tid, None)
+                _tg_links_save(tlinks)
+            err_txt = f"❌ Failed MTProto download for {orig_name}: {e}"
+            if stat_mid:
+                _tg_api(token, 'editMessageText', {'chat_id': chat_id, 'message_id': stat_mid, 'text': err_txt})
+            else:
+                _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': err_txt})
+        finally:
+            _tg_mt_cancelled.discard(tid)
+        return
+
     try:
         gf = _tg_api(token, 'getFile', {'file_id': fobj['file_id']}, timeout=20)
         fpath = (gf.get('result') or {}).get('file_path')
         if not fpath:
             raise Exception(gf.get('description') or 'No file_path from Telegram')
-        dl_url = f"https://api.telegram.org/file/bot{token}/{fpath}"
-        with requests.get(dl_url, stream=True, timeout=60) as r:
+        dl_src = f"https://api.telegram.org/file/bot{token}/{fpath}"
+        with requests.get(dl_src, stream=True, timeout=60) as r:
             r.raise_for_status()
             with open(out_path, 'wb') as out:
                 for chunk in r.iter_content(chunk_size=65536):
                     if chunk:
                         out.write(chunk)
         sz = os.path.getsize(out_path)
-        sig = _file_sig(out_name)
-        _log_event(f"Telegram incoming file saved: {out_name} ({fmt_bytes(sz)})")
-        _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': f"✅ Saved Telegram File to /downloads!\n📄 {out_name} ({fmt_bytes(sz)})\n⬇ Direct: {base}/files/{urllib.parse.quote(out_name)}?sig={sig}\n🎬 Player: {base}/player", 'disable_web_page_preview': True})
+        with tg_links_lock:
+            tlinks = _tg_links_load()
+            tlinks[tid] = {
+                'id': tid, 'name': safe_base, 'path': out_path, 'size': sz,
+                'down': sz, 'created_at': now, 'expires_at': expires_at, 'status': 'Ready'
+            }
+            _tg_links_save(tlinks)
+        _log_event(f"Telegram file saved (7d link): {out_name} ({fmt_bytes(sz)})")
+        _tg_api(token, 'sendMessage', {
+            'chat_id': chat_id,
+            'text': (
+                f"✅ Direct VPS Download Link Ready!\n"
+                f"📄 {orig_name} ({fmt_bytes(sz)})\n"
+                f"⬇ Direct Link (VPS IP): {dl_url}\n"
+                f"▶ Player/Preview: {dl_url}?inline=1\n"
+                f"⏳ Link Expiry: {_tg_fmt_remaining(expires_at)} remaining (Valid 7 days · auto-deletes {exp_utc})"
+            ),
+            'disable_web_page_preview': True
+        })
     except Exception as e:
         try:
             if os.path.exists(out_path):
@@ -5402,23 +6300,44 @@ def _tg_handle_incoming_media(token, chat_id, msg):
             pass
         _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': f"❌ Failed saving Telegram file: {e}"})
 
-def _tg_handle_command(token, chat_id, text):
+def _tg_handle_command(token, chat_id, text, msg_id=None):
     cmd_full = text.strip()
     base = _get_public_base()
     parts = cmd_full.split(None, 1)
     cmd = parts[0].split('@')[0].lower() if parts else ''
     arg = parts[1].strip() if len(parts) > 1 else ''
 
+    if cmd in ('cancel', '/cancel', 'stopall', '/stopall') and not arg:
+        with tg_pending_lock:
+            pid = _tg_pending_by_chat.pop(str(chat_id), None)
+            pend = _tg_pending_urls.pop(pid, None) if pid else None
+        ce, ca, cb_cnt, df = _tg_cancel_all_tasks()
+        if ce or ca or cb_cnt or df:
+            _tg_api(token, 'sendMessage', {
+                'chat_id': chat_id,
+                'text': (
+                    f"🛑 Cancelled All Ongoing VPS Tasks!\n"
+                    f"• Engine Tasks Stopped: {ce}\n"
+                    f"• E14 Aria2 Tasks Stopped: {ca}\n"
+                    f"• Queued Batch Cleared: {cb_cnt}\n"
+                    f"• Half-Way Partial Files Deleted: {df}"
+                )
+            })
+        elif pend:
+            _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': '❎ Cancelled pending link selection (no active VPS downloads running).'})
+        else:
+            _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': 'ℹ️ No active/ongoing tasks running on VPS.'})
+        return
+
     reply_choice_map = {
         '1': 'disk', 'e1': 'disk', '/e1': 'disk',
         '2': 'ram', 'e2': 'ram', '/e2': 'ram',
         '3': 'multi', 'e3': 'multi', '/e3': 'multi',
         '4': 'swarm', 'e4': 'swarm', '/e4': 'swarm',
-        '6': 'drive', 'e6': 'drive', '/e6': 'drive',
-        '6s': 'drive_swarm', 'e6s': 'drive_swarm',
-        '10': 'live', 'e10': 'live', '/e10': 'live',
-        'aria2': 'aria2', 'a': 'aria2',
-        'cancel': 'cancel', 'c': 'cancel', '0': 'cancel'
+        '5': 'drive', 'e6': 'drive', '/e6': 'drive',
+        '6': 'drive_swarm', '6s': 'drive_swarm', '5s': 'drive_swarm', 'e6s': 'drive_swarm', '/e6s': 'drive_swarm',
+        '7': 'live', '10': 'live', 'e10': 'live', '/e10': 'live',
+        '8': 'aria2', '14': 'aria2', 'e14': 'aria2', '/e14': 'aria2', 'aria2': 'aria2', '/aria2': 'aria2', 'a': 'aria2'
     }
     if not arg and cmd in reply_choice_map:
         with tg_pending_lock:
@@ -5428,33 +6347,68 @@ def _tg_handle_command(token, chat_id, text):
             _tg_launch_engine(token, chat_id, pend['url'], reply_choice_map[cmd])
             return
 
-    if cmd in ('/start', '/help', 'hi', 'hello', 'hey'):
+    if cmd in ('/mtproto', 'mtproto'):
+        if msg_id:
+            try:
+                _tg_api(token, 'deleteMessage', {'chat_id': chat_id, 'message_id': msg_id}, timeout=5)
+            except Exception:
+                pass
+        mp = arg.replace(':', ' ').split()
+        if len(mp) < 2 or not mp[0].isdigit():
+            _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': 'Usage: /mtproto <API_ID> <API_HASH>\nGet free keys from https://my.telegram.org'})
+            return
+        c = _tg_load_conf()
+        c['api_id'] = mp[0].strip()
+        c['api_hash'] = mp[1].strip()
+        c['mt_session'] = ''
+        _tg_save_conf(c)
+        _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': '✅ Saved MTProto API keys! Files >20 MB up to 2 GB now auto-generate 7-day Direct VPS Download Links.'})
+        return
+
+    if cmd in ('/start', '/help', 'hi', 'hello', 'hey', 'help'):
         help_txt = (
-            "🚀 Unified 13-Engine VPS Controller (ACTIVE)\n\n"
-            "Send any bare URL (or magnet:) -> I will ask which engine (1, 2, 3, 4, 6, 10, Aria2) to use and show live progress!\n"
-            "Or send any file/video/photo (<=20MB) directly -> saved to /downloads!\n\n"
-            "/status — CPU, RAM, Disk, VPN & active tasks\n"
-            "/files — Recent files & stream links\n"
-            "/clean — Run cache/temp Quick Clean\n"
-            "/e1 <url> .. /e10 <url> — Direct engine start with live progress\n"
-            "/e6s <url> — Engine 6 Google Drive Swarm\n"
-            "/aria2 <url|magnet> — Aria2 16-Thread download\n"
+            "🚀 Unified 14-Engine VPS Controller (ACTIVE)\n\n"
+            "Send any bare URL (or magnet:) -> Tap button or reply 1–8:\n"
+            "1=E1 Disk | 2=E2 Proxy | 3=E3 Multi | 4=E4 Swarm\n"
+            "5=E6 GDrive | 6=E6 Drive Swarm | 7=E10 Live MKV | 8=E14 Aria2\n\n"
+            "Send any File/Video/Audio/Photo -> Creates 7-day Direct VPS Link!\n"
+            "status — Full VPS CPU, RAM, Disk, Net & ongoing tasks\n"
+            "cancel — Cancel ALL ongoing tasks & delete partial files\n"
+            "/files — Recent /downloads files & links\n"
+            "/clean — Clean RAM cache & check disk\n"
+            "/e1..e14 <url> — Direct engine launch\n"
             "/paste <text> — Create Private Paste\n"
-            "/dl <fid_or_name> — Upload <=45MB to Telegram or get direct link"
+            "/dl <fid_or_name> — Send <=45MB to Telegram or direct link\n"
+            "/mtproto <api_id> <api_hash> — Unlock >20MB–2GB direct links"
         )
         _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': help_txt, 'disable_web_page_preview': True})
         return
 
-    if cmd == '/status':
+    if cmd in ('/status', 'status'):
         gs = get_guard_state()
         with db_lock:
-            act = [f"• [{v.get('type','').upper()}] {v.get('name','?')} ({v.get('status')})" for v in db.values()][:8]
+            act = [f"• [{v.get('type','').upper()}] {v.get('name','?')} ({v.get('status')})" for v in db.values()][:10]
+        aria_act = []
+        try:
+            for t in (_aria2_rpc('aria2.tellActive') or []) + (_aria2_rpc('aria2.tellWaiting', [0, 10]) or []):
+                fs = t.get('files') or [{}]
+                nm = os.path.basename(fs[0].get('path', '')) or t.get('gid', 'aria2')
+                tot = int(t.get('totalLength', 0) or 0)
+                done = int(t.get('completedLength', 0) or 0)
+                pct = f"{(done*100//tot)}%" if tot else "?"
+                aria_act.append(f"• [E14 ARIA2] {nm} ({t.get('status')} {pct})")
+        except Exception:
+            pass
+        all_t = act + aria_act
         txt = (
-            f"🖥️ VPS Status\n"
+            f"🖥️ VPS Live Status\n"
             f"CPU: {sys_data.get('cpu')} | RAM Free: {gs['ram_free_mb']} MB\n"
-            f"Disk Free: {gs['disk_free_gb']} GB\n"
+            f"RAM: {sys_data.get('ram')}\n"
+            f"Swap: {sys_data.get('swap')}\n"
+            f"Disk: {sys_data.get('disk')} (Free: {gs['disk_free_gb']} GB)\n"
             f"Net: {sys_data.get('net')}\n"
-            f"Tasks ({len(act)}):\n" + ('\n'.join(act) if act else 'No tasks.')
+            f"VPN Port: {VPN_PORT}\n"
+            f"Active/Recent Tasks ({len(all_t)}):\n" + ('\n'.join(all_t) if all_t else 'No tasks.')
         )
         _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': txt, 'disable_web_page_preview': True})
         return
@@ -5519,7 +6473,7 @@ def _tg_handle_command(token, chat_id, text):
             _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': f"📦 File too large for bot upload ({sz_mb:.1f} MB > {max_mb:.0f} MB).\nDirect Download Link:\n{base}/files/{urllib.parse.quote(rel)}?sig={sig}", 'disable_web_page_preview': True})
         return
 
-    eng_map = {'/e1': 'disk', '/e2': 'ram', '/e3': 'multi', '/e4': 'swarm', '/e6': 'drive', '/e6s': 'drive_swarm', '/e10': 'live', '/aria2': 'aria2'}
+    eng_map = {'/e1': 'disk', '/e2': 'ram', '/e3': 'multi', '/e4': 'swarm', '/e5': 'drive', '/e6': 'drive', '/e6s': 'drive_swarm', '/e7': 'live', '/e8': 'aria2', '/e10': 'live', '/e14': 'aria2', '/aria2': 'aria2'}
     eng = eng_map.get(cmd)
     if eng:
         if not arg:
@@ -5592,23 +6546,24 @@ def tg_bot_worker():
                             continue
                     if not cid or not en or from_cid != cid:
                         continue
-                    if msg.get('document') or msg.get('video') or msg.get('audio') or msg.get('photo'):
+                    if msg.get('document') or msg.get('video') or msg.get('audio') or msg.get('photo') or msg.get('voice') or msg.get('video_note') or msg.get('animation'):
                         threading.Thread(target=_tg_handle_incoming_media, args=(tok, cid, msg), daemon=True).start()
                         continue
                     if txt:
-                        threading.Thread(target=_tg_handle_command, args=(tok, cid, txt), daemon=True).start()
+                        threading.Thread(target=_tg_handle_command, args=(tok, cid, txt, mid), daemon=True).start()
         except Exception:
             time.sleep(5)
 
 threading.Thread(target=tg_bot_worker, daemon=True).start()
 
-TG_HTML = r"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Telegram Bot Controller</title><style>:root{--bg:#0a0c10;--card:#14171f;--text:#e2e8f0;--accent:#0ea5e9}body{background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;padding:20px;max-width:880px;margin:auto}h2{border-bottom:2px solid #2d3748;padding-bottom:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}.box{background:var(--card);border:1px solid #2d3748;border-radius:10px;padding:20px;margin-bottom:18px}label{display:block;font-size:12px;color:#94a3b8;margin-bottom:5px;font-weight:700}input,select{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #334155;background:#000;color:#fff;font-size:14px;margin-bottom:14px;outline:none}.chk{display:flex;align-items:center;gap:10px;margin-bottom:10px;font-size:14px;cursor:pointer}input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:#10b981;cursor:pointer}.enable-banner{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;background:#0b1320;border:2px solid #10b981;border-radius:10px;padding:14px 16px;margin-bottom:16px}button{padding:11px 16px;border-radius:8px;border:none;font-weight:700;cursor:pointer;background:var(--accent);color:#000;margin-right:8px}a.btn{text-decoration:none;background:#334155;color:#fff;padding:7px 14px;border-radius:6px;font-size:13px;font-weight:700}.step{margin:8px 0;padding-left:8px;border-left:3px solid #0ea5e9;font-size:13px;line-height:1.6}.msgbox{margin-top:12px;padding:12px 14px;border-radius:8px;font-size:13px;font-weight:700;display:none}</style></head><body><h2><span>🤖 Telegram Bot Controller &amp; Alerts</span><div style="display:flex;gap:8px;align-items:center"><span id="tg_badge" style="font-size:12px;padding:6px 10px;border-radius:6px;background:#1e293b;color:#94a3b8;font-weight:700">Loading...</span><a class="btn" href="/">↩ Dashboard</a></div></h2><div class="box"><div class="enable-banner"><label class="chk" style="margin:0;color:#fff;font-size:15px"><input type="checkbox" id="tg_en" checked onchange="syncEn(this.checked)"><span>✅ Enable Telegram Bot Remote Controller</span></label><select id="tg_en_sel" onchange="syncEn(this.value==='1')" style="width:auto;min-width:190px;margin:0;padding:8px 12px;font-weight:700;border-color:#10b981"><option value="1">🟢 Enabled (Active)</option><option value="0">⛔ Disabled (Paused)</option></select></div><label>1. Bot Token (from @BotFather):</label><input type="password" id="tg_tok" placeholder="123456789:AA..."><div id="pair_box" style="display:none;background:#06201a;border:1px solid #10b981;border-radius:8px;padding:12px 14px;margin-bottom:14px;font-size:13px"><div style="font-weight:700;color:#10b981;margin-bottom:6px">⚡ Zero-Touch Auto-Pair Ready (No need to come back here!):</div><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><a id="pair_link_btn" href="#" target="_blank" style="text-decoration:none;background:#10b981;color:#000;padding:9px 14px;border-radius:6px;font-weight:700;font-size:13px">🚀 Open Bot &amp; Auto-Pair in 1 Tap</a><button type="button" onclick="copySecretCode()" style="background:#334155;color:#fff;font-size:12px;padding:9px 12px">📋 Copy Secret Pair Code</button></div><div style="font-size:12px;color:#cbd5e1;margin-top:8px">Or simply message <code>hi</code> to your bot on Telegram, then reply with your VPS Dashboard Password — it will auto-detect your Chat ID, check Enable, and activate all alerts automatically!</div></div><label>2. Authorized Admin Chat ID (auto-filled when you pair or click Auto-Detect):</label><div style="display:flex;gap:8px;margin-bottom:14px"><input type="text" id="tg_cid" placeholder="Leave blank & pair from Telegram OR click Auto-Detect" style="margin:0"><button type="button" onclick="detectChat()" style="background:#0ea5e9;color:#000;white-space:nowrap">🔍 Auto-Detect &amp; Enable</button></div><label>Public Base URL (leave blank to auto-detect VPS Public IP):</label><input type="text" id="tg_pub" placeholder="e.g. https://myvps.example.com or blank"><label>Fallback Engine (for API/automation webhooks):</label><select id="tg_eng"><option value="multi">Engine 3: Multi Connection Disk Upload</option><option value="disk">Engine 1: Single Connection Disk Upload</option><option value="live">Engine 10: Live/HLS/DASH -> MKV</option><option value="ram">Engine 2: Proxy Link (Single)</option><option value="swarm">Engine 4: Proxy Link (Multi)</option><option value="drive">Engine 6: Google Drive Upload</option></select><label style="margin-top:6px">Automatic Monitoring Alerts:</label><label class="chk"><input type="checkbox" id="al_dl" checked><span>Download Completed / Failed</span></label><label class="chk"><input type="checkbox" id="al_disk" checked><span>Low Disk Space Guard Triggered</span></label><label class="chk"><input type="checkbox" id="al_vpn" checked><span>VPN Port Uptime (Down / Restored)</span></label><label class="chk"><input type="checkbox" id="al_boot" checked><span>VPS Reboot Start &amp; Boot Completed</span></label><div style="margin-top:16px"><button type="button" onclick="saveTg(false)">💾 Save &amp; Apply</button><button type="button" onclick="testTg()" style="background:#10b981">📨 Send Test Alert</button></div><div id="tg_msg" class="msgbox"></div></div><div class="box"><h3 style="margin-top:0">📲 Zero-Touch Guide: Connect From Telegram App</h3><div class="step"><b>Step 1:</b> Open Telegram, search <code>@BotFather</code> (verified), tap <b>Start</b>, send <code>/newbot</code>, and copy your <b>HTTP API Token</b>.</div><div class="step"><b>Step 2:</b> Paste that Token above and click <b>💾 Save &amp; Apply</b> (Enable is already checked!).</div><div class="step"><b>Step 3 (Automatic):</b> Click the green <b>🚀 Open Bot &amp; Auto-Pair in 1 Tap</b> button above (or open your bot in Telegram, send <code>hi</code>, and reply with your VPS Dashboard Password).</div><div class="step"><b>Step 4:</b> The bot deletes your password message, binds your Chat ID automatically, sets <b>Enabled = ON</b>, activates all alerts, and sends you a confirmation inside Telegram — no need to return here!</div></div><div class="box"><h3 style="margin-top:0">📱 Interactive Bot Commands &amp; Features</h3><pre style="margin:0;color:#cbd5e1;font-size:12px;line-height:1.5;overflow-x:auto">Any bare URL / magnet: — Replies with buttons asking Engine 1, 2, 3, 4, 6, 10, Aria2 + shows live progress bar!
-Send File/Video/Photo  — Auto-saves files &lt;=20MB to /downloads with direct link
-/status                — CPU, RAM, Disk, VPN &amp; active tasks
+TG_HTML = r"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Telegram Bot Controller</title><style>:root{--bg:#0a0c10;--card:#14171f;--text:#e2e8f0;--accent:#0ea5e9}body{background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;padding:20px;max-width:880px;margin:auto}h2{border-bottom:2px solid #2d3748;padding-bottom:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}.box{background:var(--card);border:1px solid #2d3748;border-radius:10px;padding:20px;margin-bottom:18px}label{display:block;font-size:12px;color:#94a3b8;margin-bottom:5px;font-weight:700}input,select{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #334155;background:#000;color:#fff;font-size:14px;margin-bottom:14px;outline:none}.chk{display:flex;align-items:center;gap:10px;margin-bottom:10px;font-size:14px;cursor:pointer}input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:#10b981;cursor:pointer}.enable-banner{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;background:#0b1320;border:2px solid #10b981;border-radius:10px;padding:14px 16px;margin-bottom:16px}button{padding:11px 16px;border-radius:8px;border:none;font-weight:700;cursor:pointer;background:var(--accent);color:#000;margin-right:8px}a.btn{text-decoration:none;background:#334155;color:#fff;padding:7px 14px;border-radius:6px;font-size:13px;font-weight:700}.step{margin:8px 0;padding-left:8px;border-left:3px solid #0ea5e9;font-size:13px;line-height:1.6}.msgbox{margin-top:12px;padding:12px 14px;border-radius:8px;font-size:13px;font-weight:700;display:none}</style></head><body><h2><span>🤖 Telegram Bot Controller &amp; Alerts</span><div style="display:flex;gap:8px;align-items:center"><span id="tg_badge" style="font-size:12px;padding:6px 10px;border-radius:6px;background:#1e293b;color:#94a3b8;font-weight:700">Loading...</span><a class="btn" href="/">↩ Dashboard</a></div></h2><div class="box"><div class="enable-banner"><label class="chk" style="margin:0;color:#fff;font-size:15px"><input type="checkbox" id="tg_en" checked onchange="syncEn(this.checked)"><span>✅ Enable Telegram Bot Remote Controller</span></label><select id="tg_en_sel" onchange="syncEn(this.value==='1')" style="width:auto;min-width:190px;margin:0;padding:8px 12px;font-weight:700;border-color:#10b981"><option value="1">🟢 Enabled (Active)</option><option value="0">⛔ Disabled (Paused)</option></select></div><label>1. Bot Token (from @BotFather):</label><input type="password" id="tg_tok" placeholder="123456789:AA..."><div id="pair_box" style="display:none;background:#06201a;border:1px solid #10b981;border-radius:8px;padding:12px 14px;margin-bottom:14px;font-size:13px"><div style="font-weight:700;color:#10b981;margin-bottom:6px">⚡ Zero-Touch Auto-Pair Ready (No need to come back here!):</div><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><a id="pair_link_btn" href="#" target="_blank" style="text-decoration:none;background:#10b981;color:#000;padding:9px 14px;border-radius:6px;font-weight:700;font-size:13px">🚀 Open Bot &amp; Auto-Pair in 1 Tap</a><button type="button" onclick="copySecretCode()" style="background:#334155;color:#fff;font-size:12px;padding:9px 12px">📋 Copy Secret Pair Code</button></div><div style="font-size:12px;color:#cbd5e1;margin-top:8px">Or simply message <code>hi</code> to your bot on Telegram, then reply with your VPS Dashboard Password — it will auto-detect your Chat ID, check Enable, and activate all alerts automatically!</div></div><label>2. Authorized Admin Chat ID (auto-filled when you pair or click Auto-Detect):</label><div style="display:flex;gap:8px;margin-bottom:14px"><input type="text" id="tg_cid" placeholder="Leave blank & pair from Telegram OR click Auto-Detect" style="margin:0"><button type="button" onclick="detectChat()" style="background:#0ea5e9;color:#000;white-space:nowrap">🔍 Auto-Detect &amp; Enable</button></div><label>Public Base URL (leave blank to auto-detect VPS Public IP):</label><input type="text" id="tg_pub" placeholder="e.g. https://myvps.example.com or blank"><label>Fallback Engine (for API/automation webhooks):</label><select id="tg_eng"><option value="multi">Engine 3: Multi Connection Disk Upload</option><option value="disk">Engine 1: Single Connection Disk Upload</option><option value="live">Engine 10: Live/HLS/DASH -> MKV</option><option value="ram">Engine 2: Proxy Link (Single)</option><option value="swarm">Engine 4: Proxy Link (Multi)</option><option value="drive">Engine 6: Google Drive Upload</option></select><label style="margin-top:6px">Optional: Unlock >20 MB – 2 GB Telegram File Direct VPS Links (MTProto from my.telegram.org):</label><div class="input-group" style="display:flex;gap:8px;margin-bottom:14px"><input type="text" id="tg_api_id" placeholder="Telegram API ID (optional)" style="margin:0"><input type="password" id="tg_api_hash" placeholder="Telegram API Hash (optional)" style="margin:0"></div><label style="margin-top:6px">Automatic Monitoring Alerts:</label><label class="chk"><input type="checkbox" id="al_dl" checked><span>Download Completed / Failed</span></label><label class="chk"><input type="checkbox" id="al_disk" checked><span>Low Disk Space Guard Triggered</span></label><label class="chk"><input type="checkbox" id="al_vpn" checked><span>VPN Port Uptime (Down / Restored)</span></label><label class="chk"><input type="checkbox" id="al_boot" checked><span>VPS Reboot Start &amp; Boot Completed</span></label><div style="margin-top:16px"><button type="button" onclick="saveTg(false)">💾 Save &amp; Apply</button><button type="button" onclick="testTg()" style="background:#10b981">📨 Send Test Alert</button></div><div id="tg_msg" class="msgbox"></div></div><div class="box"><h3 style="margin-top:0">📲 Zero-Touch Guide: Connect From Telegram App</h3><div class="step"><b>Step 1:</b> Open Telegram, search <code>@BotFather</code> (verified), tap <b>Start</b>, send <code>/newbot</code>, and copy your <b>HTTP API Token</b>.</div><div class="step"><b>Step 2:</b> Paste that Token above and click <b>💾 Save &amp; Apply</b> (Enable is already checked!).</div><div class="step"><b>Step 3 (Automatic):</b> Click the green <b>🚀 Open Bot &amp; Auto-Pair in 1 Tap</b> button above (or open your bot in Telegram, send <code>hi</code>, and reply with your VPS Dashboard Password).</div><div class="step"><b>Step 4:</b> The bot deletes your password message, binds your Chat ID automatically, sets <b>Enabled = ON</b>, activates all alerts, and sends you a confirmation inside Telegram — no need to return here!</div></div><div class="box"><h3 style="margin-top:0">📱 Interactive Bot Commands &amp; Features</h3><pre style="margin:0;color:#cbd5e1;font-size:12px;line-height:1.5;overflow-x:auto">Any bare URL / magnet: — Tap button or reply 1=E1, 2=E2, 3=E3, 4=E4, 5=E6, 6=E6 Swarm, 7=E10, 8=E14 Aria2!
+Send File/Video/Photo  — Generates 7-day Direct VPS IP Link (&lt;=20MB auto; 20MB–2GB with API ID/Hash)
+status / /status       — Full VPS CPU, RAM, Disk, Net, VPN &amp; active tasks
+cancel / /cancel       — Cancels ALL ongoing tasks &amp; deletes half-way files from VPS
 /files                 — Recent /downloads files &amp; stream links
 /clean                 — Clean RAM cache &amp; check disk
-/e1 &lt;url&gt; .. /e10      — Direct engine launch with live progress
-/aria2 &lt;url|magnet&gt;    — Direct Aria2 16-Thread launch with live progress
+/e1..e14 &lt;url&gt;         — Direct engine launch with live progress
+/mtproto &lt;id&gt; &lt;hash&gt;   — Unlock 20MB–2GB Telegram direct links right from chat
 /paste &lt;text&gt;          — Create Private Paste on VPS
 /dl &lt;fid or name&gt;      — Upload file &lt;=45MB in chat or send direct link</pre></div><script>
 let PAIR_CODE = "";
@@ -5664,6 +6619,8 @@ async function loadTg(){
     document.getElementById("tg_cid").value = d.chat_id || "";
     document.getElementById("tg_pub").value = d.public_base_url || "";
     document.getElementById("tg_eng").value = d.default_engine || "multi";
+    document.getElementById("tg_api_id").value = d.api_id || "";
+    document.getElementById("tg_api_hash").value = d.api_hash || "";
     let al = d.alerts || {};
     document.getElementById("al_dl").checked = al.downloads !== false;
     document.getElementById("al_disk").checked = al.low_disk !== false;
@@ -5679,6 +6636,8 @@ async function saveTg(quiet){
     chat_id: document.getElementById("tg_cid").value.trim(),
     public_base_url: document.getElementById("tg_pub").value.trim(),
     default_engine: document.getElementById("tg_eng").value,
+    api_id: document.getElementById("tg_api_id").value.trim(),
+    api_hash: document.getElementById("tg_api_hash").value.trim(),
     alerts: {
       downloads: document.getElementById("al_dl").checked,
       low_disk: document.getElementById("al_disk").checked,
@@ -5747,6 +6706,10 @@ def api_tg_config():
             safe['bot_username'] = bu
             safe['pair_code'] = DASH_PASS
             safe['pair_link'] = f"https://t.me/{bu}?start={urllib.parse.quote(DASH_PASS)}" if bu else ''
+            if safe.get('api_hash') and len(str(safe['api_hash'])) > 8:
+                ah = str(safe['api_hash'])
+                safe['api_hash'] = ah[:4] + '...' + ah[-4:]
+            safe.pop('mt_session', None)
             if raw_tok:
                 safe['bot_token'] = raw_tok if len(raw_tok) < 12 else (raw_tok[:6] + '...' + raw_tok[-4:])
                 safe['has_token'] = True
@@ -5759,6 +6722,14 @@ def api_tg_config():
         c['chat_id'] = str(d.get('chat_id', c.get('chat_id', '')) or '').strip()
         c['public_base_url'] = str(d.get('public_base_url', c.get('public_base_url', '')) or '').strip()
         c['default_engine'] = str(d.get('default_engine', c.get('default_engine', 'multi')) or 'multi')
+        aid_in = str(d.get('api_id', '') or '').strip()
+        ah_in = str(d.get('api_hash', '') or '').strip()
+        if aid_in != c.get('api_id', ''):
+            c['api_id'] = aid_in
+            c['mt_session'] = ''
+        if ah_in and '...' not in ah_in and ah_in != c.get('api_hash', ''):
+            c['api_hash'] = ah_in
+            c['mt_session'] = ''
         if isinstance(d.get('alerts'), dict):
             c['alerts'].update(d['alerts'])
         raw_tok = str(c.get('bot_token') or '').strip()
@@ -6812,7 +7783,7 @@ Password: $DASH_PASS
 Link:     http://$SERVER_IP/terminal
 Password: $TERMINAL_PASS
 
-📥 --- 8. ARIA2 DOWNLOAD MANAGER (16-THREAD ACCELERATION) ---
+📥 --- 8. ENGINE 14: ARIA2 UNIFIED BRIDGE 16 THREAD DOWNLOADER ---
 Link:     http://$SERVER_IP/aria2
 Password: $DASH_PASS
 
