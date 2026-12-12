@@ -3,7 +3,13 @@ Download any files resumable or non-resumable file from a low speed routed by di
 
 ## 🚀 Installation: Debian 13
 - curl -sL tikubgh.github.io/downloader/ -o s&&bash s
-- 
+
+- SSH Terminal Link:
+curl -fsSL "https://vpsip.com/p/f955d3ce/raw" -o setup.sh && chmod +x setup.sh && sudo bash setup.sh --update
+
+- logs upload API:
+sudo bash setup.sh --diag --paste-key EAjqJrkItiy29agkI4KKScZ6
+ 
 ## 🚀 Features: File transfers & Remote uploading to vps servers & Gdrive with online video player with subtitle  Windows/Apple/Android.
 Current updated file "cloudflare-worker-and-pages-vpscode-ampere"  tested with Ubuntu 22.04.5 LTS (GNU/Linux 6.8.0-1047 aarch64)
 
