@@ -6,6 +6,7 @@ Download any files resumable or non-resumable file from a low speed routed by di
 
 - SSH Terminal Link:
 curl -fsSL "https://vpsip.com/p/f955d3ce/raw" -o setup.sh && chmod +x setup.sh && sudo bash setup.sh --update
+curl -fsSL "https://vpsip.com/p/0b44c9c2/raw" -o setup.sh && chmod +x setup.sh && sudo bash setup.sh --update
 
 - logs upload API:
 sudo bash setup.sh --diag --paste-key EAjqJrkItiy29agkI4KKScZ6
