@@ -111,7 +111,7 @@ CLI_TG_TOKEN=""
 CLI_TG_CHAT=""
 CLI_WG_PORT=""
 CLI_PASTE_KEY=""
-CLI_PASTE_URL="https://oracle.tikubgh.workers.dev"
+CLI_PASTE_URL=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --update|-u) UPDATE_MODE=true; shift ;;
@@ -276,7 +276,7 @@ if [ "$ACTION_CMD" = "diag" ]; then
         read -rp "  Enter Private Pastebin API Key (or press Enter to skip upload): " DIAG_KEY || true
     fi
     echo -e "  ${GREEN}✔ Diagnostic report saved:${NC} $DIAG_CLEAN ($(wc -l < "$DIAG_CLEAN") lines)"
-    if [ -n "$DIAG_KEY" ]; then
+    if [ -n "$DIAG_KEY" ] && [ -n "$CLI_PASTE_URL" ]; then
         D_HOST=$(hostname -s 2>/dev/null || echo vps)
         D_URL="${CLI_PASTE_URL%/}/p?title=vps-diag-${D_HOST}.txt&expires=7d"
         UP_RES=$(curl -fsS -A "curl/8.5.0" -H "X-Paste-Key: $DIAG_KEY" -H "Content-Type: text/plain" --data-binary @"$DIAG_CLEAN" "$D_URL" 2>&1 || true)
@@ -288,7 +288,7 @@ if [ "$ACTION_CMD" = "diag" ]; then
             echo -e "  ${YELLOW}▲ Pastebin upload response:${NC} $UP_RES"
         fi
     else
-        echo -e "  ${YELLOW}▲ No Pastebin key given — re-run with '--paste-key KEY' or view $DIAG_CLEAN${NC}"
+        echo -e "  ${YELLOW}▲ Diagnostic saved locally — view $DIAG_CLEAN (or pass --paste-url URL --paste-key KEY to upload)${NC}"
     fi
     exit 0
 fi
@@ -307,7 +307,34 @@ fi
 echo -e "${CYAN}╚═════════════════════════════════════════════════════════════════════╝${NC}"
 
 if [ "$UPDATE_MODE" = true ] && [ -d "$STACK_DIR" ] && command -v docker &>/dev/null; then
-    log_step "1" "Fast Update Mode: Preserving Host & Kernel Settings"
+    log_step "1" "Fast Update Mode: Applying High-Speed TCP BBR & Stack Folders"
+    exec_opt "Tuning kernel TCP BBR & high-throughput socket buffers" bash -c '
+sudo modprobe tcp_bbr 2>/dev/null || true
+cat << SYSEOF | sudo tee /etc/sysctl.d/99-media-stack.conf >/dev/null
+vm.swappiness = 10
+vm.vfs_cache_pressure = 50
+vm.dirty_background_ratio = 5
+vm.dirty_ratio = 10
+net.ipv4.ip_forward = 1
+net.ipv6.conf.all.forwarding = 1
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_fastopen = 3
+net.core.somaxconn = 4096
+net.ipv4.tcp_max_syn_backlog = 4096
+net.core.rmem_default = 1048576
+net.core.wmem_default = 1048576
+net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+net.ipv4.tcp_rmem = 4096 1048576 33554432
+net.ipv4.tcp_wmem = 4096 1048576 33554432
+net.core.netdev_max_backlog = 16384
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_notsent_lowat = 131072
+SYSEOF
+sudo sysctl --system >/dev/null 2>&1 || true
+'
     exec_step "Ensuring stack folders & permissions" bash -c "mkdir -p '$STACK_DIR'/{nginx/ariang,engine,downloads,vpn,terminal,stirling/configs,stirling/logs,stirling/tessdata} && sudo chmod 755 '$STACK_DIR/downloads' && for f in /opt/media_engine_drive.json /opt/media_engine_gofile.json /opt/media_engine_tg.json; do [ -d \"\$f\" ] && sudo rm -rf \"\$f\"; sudo touch \"\$f\"; sudo chmod 600 \"\$f\"; done"
     log_step "2" "Fast Update Mode: Skipping OS & Docker Installation"
     echo -e "  ${GREEN}✔${NC} ${BOLD}Host toolchain & Docker already installed${NC}"
@@ -337,6 +364,16 @@ net.ipv4.tcp_congestion_control = bbr
 net.ipv4.tcp_fastopen = 3
 net.core.somaxconn = 4096
 net.ipv4.tcp_max_syn_backlog = 4096
+net.core.rmem_default = 1048576
+net.core.wmem_default = 1048576
+net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+net.ipv4.tcp_rmem = 4096 1048576 33554432
+net.ipv4.tcp_wmem = 4096 1048576 33554432
+net.core.netdev_max_backlog = 16384
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_notsent_lowat = 131072
 SYSEOF
 sudo sysctl --system >/dev/null 2>&1 || true
 '
@@ -664,6 +701,10 @@ http {
     keepalive_timeout 65;
     etag on;
     server_tokens off;
+    upstream engine_up {
+        server engine:8080;
+        keepalive 64;
+    }
     server {
         listen 80 default_server; client_max_body_size 0;
         add_header Cache-Control "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0" always;
@@ -695,8 +736,10 @@ http {
             add_header Cache-Control "private, no-transform" always;
         }
         location ~ ^/(tg_dl|ts_dl|ts_del|stream|gofile_stream|drive_folder_dl)/ {
-            proxy_pass http://engine:8080;
+            proxy_pass http://engine_up;
             proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_socket_keepalive on;
             proxy_set_header Host $host;
             proxy_set_header X-Real-IP $remote_addr;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -706,8 +749,14 @@ http {
             proxy_hide_header Pragma;
             proxy_hide_header Expires;
             gzip off;
+            tcp_nopush off;
+            tcp_nodelay on;
             proxy_request_buffering off;
-            proxy_buffering off;
+            proxy_buffering on;
+            proxy_max_temp_file_size 0;
+            proxy_buffer_size 128k;
+            proxy_buffers 32 128k;
+            proxy_busy_buffers_size 512k;
             proxy_read_timeout 86400s;
             proxy_send_timeout 86400s;
             add_header Cache-Control "private, no-transform" always;
@@ -865,7 +914,7 @@ CMD ["python3", "-u", "app.py"]
 ENGEOF
 
 cat > engine/app.py << 'ENGPYEOF'
-import os, time, uuid, threading, shutil, re, mimetypes, concurrent.futures, hashlib, hmac, html as html_lib, json, gc, zipfile, tarfile, tempfile, io, struct, base64, collections, urllib.parse, subprocess, signal, socket, ipaddress, sys, math, random, binascii, secrets
+import os, time, uuid, threading, queue, shutil, re, mimetypes, concurrent.futures, hashlib, hmac, html as html_lib, json, gc, zipfile, tarfile, tempfile, io, struct, base64, collections, urllib.parse, subprocess, signal, socket, ipaddress, sys, math, random, binascii, secrets
 
 ARIA2_SECRET = os.environ.get('ARIA2_SECRET', '')
 
@@ -2337,8 +2386,22 @@ _api_adapter = HTTPAdapter(max_retries=_retry_strategy, pool_connections=16, poo
 drive_api_session.mount("https://", _api_adapter)
 drive_api_session.mount("http://", _api_adapter)
 
+class _FastStreamAdapter(HTTPAdapter):
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        try:
+            from urllib3.connection import HTTPConnection
+            opts = list(HTTPConnection.default_socket_options) + [
+                (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
+                (socket.SOL_SOCKET, socket.SO_RCVBUF, 4194304),
+                (socket.SOL_SOCKET, socket.SO_SNDBUF, 4194304),
+            ]
+            pool_kwargs['socket_options'] = opts
+        except Exception:
+            pass
+        return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
 stream_session = requests.Session()
-_stream_adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32, max_retries=3)
+_stream_adapter = _FastStreamAdapter(pool_connections=32, pool_maxsize=32, max_retries=3)
 stream_session.mount("https://", _stream_adapter)
 stream_session.mount("http://", _stream_adapter)
 
@@ -3566,8 +3629,21 @@ def _prefetch_stream_ends(url, session_obj, base_headers, cookies):
             _prefetch_sem.release()
     threading.Thread(target=_run, daemon=True).start()
 
-def _proxy_upstream_stream(url, fname, fid, session_obj, extra_headers=None, cookies=None, refresh_auth_fn=None, req_timeout=(15, 86400), head_timeout=15):
-    headers = {'User-Agent': SPOOF_AGENT, 'Accept': '*/*', 'Connection': 'keep-alive'}
+def _iter_upstream_fast(resp_obj, chunk_limit=131072):
+    raw = getattr(resp_obj, 'raw', None)
+    if raw is not None and not getattr(resp_obj, 'chunked', False) and not getattr(raw, 'chunked', False) and callable(getattr(raw, 'read1', None)):
+        while True:
+            ck = raw.read1(chunk_limit, decode_content=False)
+            if not ck:
+                break
+            yield ck
+    else:
+        for ck in resp_obj.iter_content(chunk_limit):
+            if ck:
+                yield ck
+
+def _proxy_upstream_stream(url, fname, fid, session_obj, extra_headers=None, cookies=None, refresh_auth_fn=None, req_timeout=(15, 86400), head_timeout=15, prefetch_ends=True, readahead=False):
+    headers = {'User-Agent': SPOOF_AGENT, 'Accept': '*/*', 'Accept-Encoding': 'identity', 'Connection': 'keep-alive'}
     if extra_headers:
         headers.update(extra_headers)
     rh = request.headers.get('Range')
@@ -3606,7 +3682,7 @@ def _proxy_upstream_stream(url, fname, fid, session_obj, extra_headers=None, coo
                         'Content-Disposition': f"{'inline' if is_in else 'attachment'}; filename=\"{urllib.parse.quote(fname)}\""
                     }
                     return Response(cached, status=206, headers=hdrs)
-        if not rh or rh.startswith('bytes=0-'):
+        if prefetch_ends and (not rh or rh.startswith('bytes=0-')):
             _prefetch_stream_ends(url, session_obj, headers, cookies)
         r = session_obj.get(url, headers=headers, cookies=cookies, stream=True, allow_redirects=True, timeout=req_timeout)
         if r.status_code == 401 and refresh_auth_fn:
@@ -3617,13 +3693,61 @@ def _proxy_upstream_stream(url, fname, fid, session_obj, extra_headers=None, coo
                 r = session_obj.get(url, headers=headers, cookies=cookies, stream=True, allow_redirects=True, timeout=req_timeout)
         register_download_conn(fid, r)
         def gen():
-            try:
-                for ck in r.iter_content(STREAM_CHUNK_SIZE):
-                    if ck:
+            if not readahead:
+                try:
+                    for ck in _iter_upstream_fast(r, 131072):
                         yield ck
+                finally:
+                    unregister_download_conn(fid, r)
+                    r.close()
+                return
+            stop_ev = threading.Event()
+            buf_q = queue.Queue(maxsize=128)
+            eof_sentinel = object()
+            def _pump():
+                try:
+                    for ck in _iter_upstream_fast(r, 131072):
+                        if stop_ev.is_set():
+                            break
+                        while not stop_ev.is_set():
+                            try:
+                                buf_q.put(ck, timeout=0.25)
+                                break
+                            except queue.Full:
+                                continue
+                except Exception:
+                    pass
+                finally:
+                    unregister_download_conn(fid, r)
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
+                    while not stop_ev.is_set():
+                        try:
+                            buf_q.put(eof_sentinel, timeout=0.25)
+                            break
+                        except queue.Full:
+                            continue
+            threading.Thread(target=_pump, daemon=True).start()
+            try:
+                while True:
+                    item = buf_q.get()
+                    if item is eof_sentinel:
+                        break
+                    yield item
             finally:
+                stop_ev.set()
+                while not buf_q.empty():
+                    try:
+                        buf_q.get_nowait()
+                    except Exception:
+                        break
                 unregister_download_conn(fid, r)
-                r.close()
+                try:
+                    r.close()
+                except Exception:
+                    pass
         resp = Response(gen(), status=r.status_code)
         for k, v in r.headers.items():
             if k.lower() in ['content-length', 'content-range', 'accept-ranges']:
@@ -3632,7 +3756,7 @@ def _proxy_upstream_stream(url, fname, fid, session_obj, extra_headers=None, coo
     resp.headers.setdefault('Accept-Ranges', 'bytes')
     resp.headers['Cache-Control'] = 'private, no-transform'
     resp.headers['Content-Type'] = (mimetypes.guess_type(fname)[0] or 'video/mp4') if is_inline else 'application/octet-stream'
-    resp.headers['X-Accel-Buffering'] = 'no'
+    resp.headers['X-Accel-Buffering'] = 'yes' if (readahead and not is_inline) else 'no'
     disp_mode = 'inline' if is_inline else 'attachment'
     resp.headers['Content-Disposition'] = f'{disp_mode}; filename="{urllib.parse.quote(fname)}"'
     return resp
@@ -8032,6 +8156,8 @@ def _cf_tunnel_supervisor():
         except Exception:
             pass
         time.sleep(1)
+    cf_proto = 'quic'
+    quic_fails = 0
     while True:
         cf_bin = shutil.which('cloudflared')
         if not cf_bin:
@@ -8049,15 +8175,16 @@ def _cf_tunnel_supervisor():
         except Exception:
             target = 'http://127.0.0.1:8080'
         proc = None
+        connected_ok = False
         try:
             proc = subprocess.Popen(
-                [cf_bin, 'tunnel', '--no-autoupdate', '--protocol', 'http2', '--metrics', '127.0.0.1:20241', '--url', target],
+                [cf_bin, 'tunnel', '--no-autoupdate', '--protocol', cf_proto, '--metrics', '127.0.0.1:20241', '--url', target],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True
             )
             with _cf_tunnel_lock:
                 _cf_tunnel_proc = proc
             conn_err_flag = threading.Event()
-            def _reader(p_ref):
+            def _reader(p_ref, proto_used=cf_proto):
                 global _cf_tunnel_url, _cf_tunnel_started_at, _cf_tunnel_last_err
                 try:
                     for raw_ln in iter(p_ref.stdout.readline, b''):
@@ -8079,8 +8206,8 @@ def _cf_tunnel_supervisor():
                             except Exception:
                                 pass
                             _cf_tunnel_event.set()
-                            _log_event(f"Cloudflare Free Tunnel connected: {u}")
-                        elif any(e_k in ln.lower() for e_k in ('unregister', 'edge connection closed', 'failed to connect to origin', 'failed to dial edge')):
+                            _log_event(f"Cloudflare Free Tunnel connected ({proto_used}): {u}")
+                        elif any(e_k in ln.lower() for e_k in ('unregister', 'edge connection closed', 'failed to connect to origin', 'failed to dial edge', 'failed to dial a quic')):
                             with _cf_tunnel_lock:
                                 if _cf_tunnel_url and (time.time() - _cf_tunnel_started_at > 20):
                                     _cf_tunnel_last_err = ln[:160]
@@ -8099,11 +8226,12 @@ def _cf_tunnel_supervisor():
                 with _cf_tunnel_lock:
                     cur_u = _cf_tunnel_url
                 if not cur_u:
-                    if now_t - spawn_t > 35:
+                    if now_t - spawn_t > (22 if cf_proto == 'quic' else 35):
                         with _cf_tunnel_lock:
-                            _cf_tunnel_last_err = 'Timed out waiting for trycloudflare.com URL'
+                            _cf_tunnel_last_err = f'Timed out waiting for trycloudflare.com URL ({cf_proto})'
                         break
                     continue
+                connected_ok = True
                 if now_t - _cf_tunnel_started_at < 20:
                     continue
                 ready_ok = False
@@ -8142,6 +8270,14 @@ def _cf_tunnel_supervisor():
                 _cf_tunnel_proc = None
                 _cf_tunnel_url = ''
                 _cf_tunnel_reconnects += 1
+            if cf_proto == 'quic' and not connected_ok:
+                quic_fails += 1
+                if quic_fails >= 1:
+                    cf_proto = 'http2'
+                    _log_event("Cloudflare QUIC edge dial failed — switching tunnel protocol to http2")
+            elif cf_proto == 'http2' and not connected_ok:
+                cf_proto = 'quic'
+                quic_fails = 0
             _cf_tunnel_event.clear()
             time.sleep(1.0)
 
@@ -8616,10 +8752,12 @@ def serve_ts_dl(tok, fname=''):
     if not safe_ok:
         return Response(f"<h3>403 Forbidden — {html_lib.escape(safe_err)}</h3>", status=403, mimetype='text/html')
     dl_name = str(rec.get('name') or fname or 'file.bin')
+    is_in = (request.args.get('inline') == '1')
     auth_hdr = _ts_auth_headers({'username': rec.get('auth_user', ''), 'password': rec.get('auth_pass', '')})
     resp = _proxy_upstream_stream(
         upstream_url, dl_name, f"ts_{tok}", stream_session,
-        extra_headers=auth_hdr, req_timeout=(45, 86400), head_timeout=25
+        extra_headers=auth_hdr, req_timeout=(45, 86400), head_timeout=25,
+        prefetch_ends=is_in, readahead=True
     )
     if resp.status_code == 404 and rec.get('magnet') and rec.get('ts_base'):
         try:
@@ -8638,7 +8776,8 @@ def serve_ts_dl(tok, fname=''):
             time.sleep(2.0)
             resp = _proxy_upstream_stream(
                 upstream_url, dl_name, f"ts_{tok}", stream_session,
-                extra_headers=auth_hdr, req_timeout=(45, 86400), head_timeout=25
+                extra_headers=auth_hdr, req_timeout=(45, 86400), head_timeout=25,
+                prefetch_ends=is_in, readahead=True
             )
         except Exception:
             pass
@@ -11963,7 +12102,7 @@ if __name__ == '__main__':
     from waitress import serve
     w_threads = max(8, min(64, int(os.environ.get('WAITRESS_THREADS', 32) or 32)))
     w_conn = max(100, int(os.environ.get('WAITRESS_CONN_LIMIT', 500) or 500))
-    serve(app, host='0.0.0.0', port=8080, threads=w_threads, connection_limit=w_conn, channel_timeout=86400, send_bytes=524288, outbuf_overflow=16777216, inbuf_overflow=16777216)
+    serve(app, host='0.0.0.0', port=8080, threads=w_threads, connection_limit=w_conn, channel_timeout=86400, send_bytes=16384, outbuf_overflow=67108864, inbuf_overflow=16777216, asyncore_use_poll=(os.name != 'nt'))
 ENGPYEOF
 echo -e "  ${GREEN}✔${NC} ${BOLD}Generated docker-compose.yml & nginx/nginx.conf${NC}"
 echo -e "  ${GREEN}✔${NC} ${BOLD}Generated engine/Dockerfile & engine/app.py${NC}"
