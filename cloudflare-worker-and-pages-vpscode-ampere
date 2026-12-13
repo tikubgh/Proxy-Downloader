@@ -694,7 +694,7 @@ http {
             add_header Accept-Ranges "bytes" always;
             add_header Cache-Control "private, no-transform" always;
         }
-        location ~ ^/(tg_dl|stream|gofile_stream|drive_folder_dl)/ {
+        location ~ ^/(tg_dl|ts_dl|ts_del|stream|gofile_stream|drive_folder_dl)/ {
             proxy_pass http://engine:8080;
             proxy_http_version 1.1;
             proxy_set_header Host $host;
@@ -702,6 +702,7 @@ http {
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
             proxy_set_header Range $http_range;
             proxy_set_header If-Range $http_if_range;
+            proxy_hide_header Cache-Control;
             proxy_hide_header Pragma;
             proxy_hide_header Expires;
             gzip off;
@@ -1128,6 +1129,9 @@ def enforce_api_auth():
 
 @app.after_request
 def add_header(response):
+    if request.path.startswith(('/files/', '/tg_dl/', '/ts_dl/', '/stream/', '/gofile_stream/', '/drive_folder_dl/')):
+        response.headers.setdefault('Cache-Control', 'private, no-transform')
+        return response
     response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0'
     response.headers['Pragma'] = 'no-cache'
     response.headers['Expires'] = '0'
@@ -1254,6 +1258,8 @@ SHORTLINKS_FILE = os.path.join(DL_DIR, ".shortlinks.json")
 DROPS_FILE = os.path.join(DL_DIR, ".drops.json")
 FEEDS_FILE = os.path.join(DL_DIR, ".feeds.json")
 TG_LINKS_FILE = os.path.join(DL_DIR, ".tg_links.json")
+TS_LINKS_FILE = os.path.join(DL_DIR, ".ts_links.json")
+TS_DELETES_FILE = os.path.join(DL_DIR, ".ts_deletes.json")
 MEGA_CREDS_FILE = os.path.join(DL_DIR, ".mega_creds.json")
 ANALYTICS_FILE = os.path.join(DL_DIR, ".analytics.json")
 EXPENSES_FILE = os.path.join(DL_DIR, ".expenses.json")
@@ -1262,7 +1268,7 @@ PLAYER_STATE_FILE = os.path.join(DL_DIR, ".player_state.json")
 CF_TUNNEL_FILE = os.path.join(DL_DIR, ".cf_tunnel.txt")
 _HIDDEN_SYS_FILES = (
     '.pastes', '.guards.json', '.shortlinks.json', '.tg_conf.json',
-    '.drops.json', '.feeds.json', '.tg_links.json', '.security.json',
+    '.drops.json', '.feeds.json', '.tg_links.json', '.ts_links.json', '.ts_deletes.json', '.security.json',
     '.mega_creds.json', '.analytics.json', '.expenses.json',
     '.ai_conf.json', '.player_state.json', '.cf_tunnel.txt'
 )
@@ -1274,6 +1280,7 @@ shortlinks_lock = threading.RLock()
 drops_lock = threading.RLock()
 feeds_lock = threading.RLock()
 tg_links_lock = threading.RLock()
+ts_links_lock = threading.RLock()
 mega_lock = threading.RLock()
 mega_cmd_lock = threading.Lock()
 analytics_lock = threading.RLock()
@@ -3559,7 +3566,7 @@ def _prefetch_stream_ends(url, session_obj, base_headers, cookies):
             _prefetch_sem.release()
     threading.Thread(target=_run, daemon=True).start()
 
-def _proxy_upstream_stream(url, fname, fid, session_obj, extra_headers=None, cookies=None, refresh_auth_fn=None):
+def _proxy_upstream_stream(url, fname, fid, session_obj, extra_headers=None, cookies=None, refresh_auth_fn=None, req_timeout=(15, 86400), head_timeout=15):
     headers = {'User-Agent': SPOOF_AGENT, 'Accept': '*/*', 'Connection': 'keep-alive'}
     if extra_headers:
         headers.update(extra_headers)
@@ -3567,13 +3574,13 @@ def _proxy_upstream_stream(url, fname, fid, session_obj, extra_headers=None, coo
     if rh:
         headers['Range'] = rh
     if request.method == 'HEAD':
-        r = session_obj.head(url, headers=headers, cookies=cookies, allow_redirects=True, timeout=15)
+        r = session_obj.head(url, headers=headers, cookies=cookies, allow_redirects=True, timeout=head_timeout)
         if r.status_code == 401 and refresh_auth_fn:
             r.close()
             nh = refresh_auth_fn()
             if nh:
                 headers.update(nh)
-                r = session_obj.head(url, headers=headers, cookies=cookies, allow_redirects=True, timeout=15)
+                r = session_obj.head(url, headers=headers, cookies=cookies, allow_redirects=True, timeout=head_timeout)
         resp = Response(status=r.status_code)
         for k, v in r.headers.items():
             if k.lower() in ['content-length', 'content-range', 'accept-ranges']:
@@ -3601,13 +3608,13 @@ def _proxy_upstream_stream(url, fname, fid, session_obj, extra_headers=None, coo
                     return Response(cached, status=206, headers=hdrs)
         if not rh or rh.startswith('bytes=0-'):
             _prefetch_stream_ends(url, session_obj, headers, cookies)
-        r = session_obj.get(url, headers=headers, cookies=cookies, stream=True, allow_redirects=True, timeout=(15, 86400))
+        r = session_obj.get(url, headers=headers, cookies=cookies, stream=True, allow_redirects=True, timeout=req_timeout)
         if r.status_code == 401 and refresh_auth_fn:
             r.close()
             nh = refresh_auth_fn()
             if nh:
                 headers.update(nh)
-                r = session_obj.get(url, headers=headers, cookies=cookies, stream=True, allow_redirects=True, timeout=(15, 86400))
+                r = session_obj.get(url, headers=headers, cookies=cookies, stream=True, allow_redirects=True, timeout=req_timeout)
         register_download_conn(fid, r)
         def gen():
             try:
@@ -7146,6 +7153,8 @@ def _resolve_player_source(raw_url):
         if os.path.commonpath([DL_DIR, abs_p]) != DL_DIR or not os.path.isfile(abs_p):
             raise ValueError("File not found in /downloads")
         return abs_p, True
+    if (is_local_url or (p.hostname and p.hostname.endswith('.trycloudflare.com'))) and path.startswith('/ts_dl/'):
+        return f"http://127.0.0.1:8080{path}" + (f"?{p.query}" if p.query else ''), False
     if is_local_url and path.startswith('/tg_dl/'):
         segs = path.split('/')
         tid = re.sub(r'[^a-zA-Z0-9_-]', '', segs[2] if len(segs) > 2 else '')
@@ -8180,6 +8189,288 @@ def _tg_links_save(data):
             json.dump(data, f, indent=2)
         os.replace(tmp, TG_LINKS_FILE)
 
+TS_LINK_TTL = 24 * 3600
+
+def _ts_links_load():
+    try:
+        with ts_links_lock:
+            if os.path.exists(TS_LINKS_FILE) and os.path.getsize(TS_LINKS_FILE) > 0:
+                with open(TS_LINKS_FILE, 'r', encoding='utf-8') as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    return d
+    except Exception:
+        pass
+    return {}
+
+def _ts_links_save(data):
+    with ts_links_lock:
+        now = time.time()
+        pruned = {
+            k: v for k, v in (data or {}).items()
+            if isinstance(v, dict) and (not v.get('expires_at') or float(v.get('expires_at', 0) or 0) > now)
+        }
+        tmp = TS_LINKS_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(pruned, f, indent=2)
+        os.replace(tmp, TS_LINKS_FILE)
+
+def _ts_deletes_load():
+    try:
+        with ts_links_lock:
+            if os.path.exists(TS_DELETES_FILE) and os.path.getsize(TS_DELETES_FILE) > 0:
+                with open(TS_DELETES_FILE, 'r', encoding='utf-8') as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    return d
+    except Exception:
+        pass
+    return {}
+
+def _ts_deletes_save(data):
+    with ts_links_lock:
+        tmp = TS_DELETES_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data or {}, f, indent=2)
+        os.replace(tmp, TS_DELETES_FILE)
+
+def _ts_remote_remove_torrent(t_hash, ts_base='', auth_user='', auth_pass=''):
+    th = str(t_hash or '').strip().lower()
+    if not th:
+        return False, ["Missing torrent hash"]
+    targets = []
+    seen = set()
+    # Try active ipports hosts first, then originating ts_base
+    for h in _ts_get_hosts():
+        bu = str(h.get('base_url') or '').rstrip('/')
+        if bu and bu not in seen:
+            seen.add(bu)
+            targets.append(h)
+    src_b = str(ts_base or '').strip().rstrip('/')
+    if src_b and src_b not in seen:
+        safe_ok, _ = _is_safe_public_url(src_b, allow_stream_schemes=False)
+        if safe_ok:
+            seen.add(src_b)
+            targets.append({'base_url': src_b, 'host_port': re.sub(r'^https?://', '', src_b), 'username': auth_user, 'password': auth_pass})
+    if not targets:
+        return False, ["No configured TorrServer ipports"]
+    ok_any = False
+    removed_from = []
+    errs = []
+    for entry in targets:
+        bu = entry['base_url'].rstrip('/')
+        hdrs = {'User-Agent': SPOOF_AGENT, 'Accept': 'application/json'}
+        hdrs.update(_ts_auth_headers(entry))
+        try:
+            r = requests.post(f"{bu}/torrents", json={'action': 'rem', 'hash': th}, headers=hdrs, timeout=12)
+            if r.status_code in (200, 204, 404):
+                ok_any = True
+                removed_from.append(entry.get('host_port') or bu)
+            else:
+                errs.append(f"{entry.get('host_port', bu)}: HTTP {r.status_code}")
+        except Exception as ex:
+            errs.append(f"{entry.get('host_port', bu)}: {str(ex)[:90]}")
+    return ok_any, (removed_from if ok_any else errs)
+
+def _ts_delete_by_token(del_tok, pop_record=True):
+    dt = re.sub(r'[^a-zA-Z0-9_-]', '', str(del_tok or ''))
+    if not dt:
+        return False, "Invalid delete token", {}
+    with ts_links_lock:
+        dels = _ts_deletes_load()
+        rec = dels.get(dt)
+        if not isinstance(rec, dict):
+            return False, "Not found", {}
+        if pop_record:
+            dels.pop(dt, None)
+            _ts_deletes_save(dels)
+        toks = list(rec.get('toks') or [])
+        if toks:
+            all_l = _ts_links_load()
+            chg = False
+            for k in toks:
+                if k in all_l:
+                    all_l.pop(k, None)
+                    chg = True
+            if chg:
+                _ts_links_save(all_l)
+    ok_rem, info_rem = _ts_remote_remove_torrent(
+        rec.get('hash', ''),
+        ts_base=rec.get('ts_base', ''),
+        auth_user=rec.get('auth_user', ''),
+        auth_pass=rec.get('auth_pass', '')
+    )
+    return ok_rem, info_rem, rec
+
+def _ts_expiry_sweeper():
+    while True:
+        try:
+            now_s = time.time()
+            dels = _ts_deletes_load()
+            expired_dts = [
+                k for k, v in dels.items()
+                if isinstance(v, dict) and float(v.get('expires_at', 0) or 0) > 0 and now_s >= float(v.get('expires_at', 0))
+            ]
+            for dt in expired_dts:
+                ok_r, info_r, rec = _ts_delete_by_token(dt, pop_record=True)
+                _log_event(f"TorrServer 24h auto-delete executed for '{rec.get('title','?')}' (ok={ok_r}): {info_r}")
+        except Exception:
+            pass
+        time.sleep(60)
+
+threading.Thread(target=_ts_expiry_sweeper, daemon=True).start()
+
+def _ts_parse_host_spec(raw):
+    s = str(raw or '').strip().rstrip('/')
+    if not s:
+        return None, "Empty host:port specification"
+    if not re.match(r'^https?://', s, re.I):
+        s = 'http://' + s
+    try:
+        pu = urllib.parse.urlparse(s)
+    except Exception as e:
+        return None, str(e)
+    if pu.scheme.lower() not in ('http', 'https') or not pu.hostname:
+        return None, "Invalid host:port (expected e.g. 185.114.178.159:8090)"
+    try:
+        port = pu.port
+    except Exception:
+        return None, "Invalid port in host:port"
+    if port is None:
+        port = 8090 if pu.scheme.lower() == 'http' else 443
+    if not (1 <= int(port) <= 65535):
+        return None, "Port out of range (1-65535)"
+    host_clean = pu.hostname.strip().lower()
+    netloc_host = f"[{host_clean}]" if ':' in host_clean else host_clean
+    base_url = f"{pu.scheme.lower()}://{netloc_host}:{int(port)}"
+    safe_ok, safe_err = _is_safe_public_url(base_url, allow_stream_schemes=False)
+    if not safe_ok:
+        return None, f"Blocked unsafe target ({safe_err})"
+    auth_user = urllib.parse.unquote(pu.username or '')
+    auth_pass = urllib.parse.unquote(pu.password or '')
+    return {
+        'id': base_url,
+        'host_port': f"{netloc_host}:{int(port)}",
+        'base_url': base_url,
+        'username': auth_user,
+        'password': auth_pass,
+    }, ""
+
+def _ts_auth_headers(entry):
+    u = str((entry or {}).get('username') or '')
+    p = str((entry or {}).get('password') or '')
+    if not u and not p:
+        return {}
+    tok = base64.b64encode(f"{u}:{p}".encode('utf-8')).decode('ascii')
+    return {'Authorization': f'Basic {tok}'}
+
+def _ts_get_hosts(conf=None):
+    c = conf if conf is not None else _tg_load_conf()
+    raw = c.get('torrserver_hosts') or []
+    out = []
+    seen = set()
+    for item in raw:
+        if isinstance(item, dict) and item.get('base_url'):
+            entry = {
+                'id': str(item.get('id') or item.get('base_url')).rstrip('/'),
+                'host_port': str(item.get('host_port') or ''),
+                'base_url': str(item.get('base_url')).rstrip('/'),
+                'username': str(item.get('username') or ''),
+                'password': str(item.get('password') or ''),
+            }
+            if not entry['host_port']:
+                parsed, _ = _ts_parse_host_spec(entry['base_url'])
+                if parsed:
+                    entry['host_port'] = parsed['host_port']
+            safe_ok, _ = _is_safe_public_url(entry['base_url'], allow_stream_schemes=False)
+            if safe_ok and entry['id'] not in seen:
+                seen.add(entry['id'])
+                out.append(entry)
+        elif isinstance(item, str):
+            parsed, _ = _ts_parse_host_spec(item)
+            if parsed and parsed['id'] not in seen:
+                seen.add(parsed['id'])
+                out.append(parsed)
+    return out
+
+def _ts_probe_host(entry, timeout=8):
+    base = str((entry or {}).get('base_url') or '').rstrip('/')
+    hdrs = {'User-Agent': SPOOF_AGENT, 'Accept': 'application/json, text/plain, */*'}
+    hdrs.update(_ts_auth_headers(entry))
+    last_err = ''
+    try:
+        r = requests.get(f"{base}/echo", headers=hdrs, timeout=timeout)
+        if r.status_code == 401:
+            return False, "HTTP 401 Unauthorized (use user:pass@ip:port)"
+        if r.status_code == 200:
+            ver = (r.text or '').strip()[:80]
+            try:
+                rt = requests.post(f"{base}/torrents", json={'action': 'list'}, headers=hdrs, timeout=timeout)
+                if rt.status_code == 401:
+                    return False, "HTTP 401 Unauthorized on /torrents (use user:pass@ip:port)"
+                if rt.status_code == 200:
+                    return True, (ver or 'TorrServer MatriX OK')
+            except Exception:
+                pass
+            return True, (ver or 'HTTP 200 OK')
+        last_err = f"HTTP {r.status_code}"
+    except Exception as e1:
+        last_err = str(e1)
+    try:
+        rt = requests.post(f"{base}/torrents", json={'action': 'list'}, headers=hdrs, timeout=timeout)
+        if rt.status_code == 401:
+            return False, "HTTP 401 Unauthorized (use user:pass@ip:port)"
+        if rt.status_code == 200:
+            return True, 'TorrServer API OK'
+        return False, f"HTTP {rt.status_code}"
+    except Exception as e2:
+        return False, str(e2 or last_err)[:140]
+
+def _ts_extract_magnet_hash(mag_url):
+    m = re.search(r'xt=urn:btih:([A-Za-z0-9]{32,64})', str(mag_url or ''), re.I)
+    if not m:
+        m2 = re.search(r'xt=urn:btmh:[0-9a-f]{4}([0-9a-f]{64})', str(mag_url or ''), re.I)
+        return m2.group(1).lower() if m2 else ''
+    h = m.group(1).strip()
+    if len(h) == 32:
+        try:
+            h = base64.b32decode(h.upper()).hex()
+        except Exception:
+            pass
+    return h.lower()
+
+def _ts_parse_file_stats(t_info):
+    if not isinstance(t_info, dict):
+        return []
+    fs = t_info.get('file_stats') or t_info.get('FileStats') or []
+    if (not fs) and t_info.get('data'):
+        try:
+            dj = json.loads(t_info['data']) if isinstance(t_info['data'], str) else t_info['data']
+            if isinstance(dj, dict):
+                ts_d = dj.get('TorrServer') or dj.get('torrserver') or {}
+                fs = ts_d.get('Files') or ts_d.get('files') or []
+        except Exception:
+            pass
+    if not isinstance(fs, list):
+        return []
+    out = []
+    for idx, f in enumerate(fs):
+        if not isinstance(f, dict):
+            continue
+        fid = f.get('id')
+        if fid is None:
+            fid = f.get('Id')
+        if fid is None:
+            fid = idx + 1
+        fpath = str(f.get('path') or f.get('Path') or f.get('name') or f"file_{fid}").strip()
+        try:
+            flen = int(f.get('length') or f.get('Length') or f.get('size') or 0)
+        except Exception:
+            flen = 0
+        out.append({'id': int(fid), 'path': fpath, 'length': flen})
+    out.sort(key=lambda x: x['id'])
+    return out
+
 def _tg_fmt_remaining(expires_at):
     rem = int((expires_at or 0) - time.time())
     if rem <= 0:
@@ -8303,13 +8594,104 @@ def serve_tg_dl(tid, fname=''):
     dl_name = rec.get('name') or os.path.basename(abs_p)
     return _serve_local_file(abs_p, dl_name, disp_mode=('inline' if is_inline else 'attachment'), mime_type=mt_t, extra_hdrs={'X-Expires-In': _tg_fmt_remaining(exp)})
 
+@app.route('/ts_dl/<tok>', methods=['GET', 'HEAD'])
+@app.route('/ts_dl/<tok>/<path:fname>', methods=['GET', 'HEAD'])
+def serve_ts_dl(tok, fname=''):
+    tok = re.sub(r'[^a-zA-Z0-9_-]', '', tok)
+    rec = _ts_links_load().get(tok)
+    if not rec:
+        return Response("<h3>404 — TorrServer proxy link not found or expired.</h3>", status=404, mimetype='text/html')
+    exp = float(rec.get('expires_at', 0) or 0)
+    if exp and time.time() > exp:
+        with ts_links_lock:
+            all_l = _ts_links_load()
+            all_l.pop(tok, None)
+            _ts_links_save(all_l)
+            dt_id = rec.get('del_tok', '')
+        if dt_id:
+            threading.Thread(target=_ts_delete_by_token, args=(dt_id, True), daemon=True).start()
+        return Response("<h3>410 Gone — This 24-hour TorrServer proxy link has expired and was auto-deleted.</h3>", status=410, mimetype='text/html')
+    upstream_url = str(rec.get('upstream_url') or '').strip()
+    safe_ok, safe_err = _is_safe_public_url(upstream_url, allow_stream_schemes=False)
+    if not safe_ok:
+        return Response(f"<h3>403 Forbidden — {html_lib.escape(safe_err)}</h3>", status=403, mimetype='text/html')
+    dl_name = str(rec.get('name') or fname or 'file.bin')
+    auth_hdr = _ts_auth_headers({'username': rec.get('auth_user', ''), 'password': rec.get('auth_pass', '')})
+    resp = _proxy_upstream_stream(
+        upstream_url, dl_name, f"ts_{tok}", stream_session,
+        extra_headers=auth_hdr, req_timeout=(45, 86400), head_timeout=25
+    )
+    if resp.status_code == 404 and rec.get('magnet') and rec.get('ts_base'):
+        try:
+            if hasattr(resp, 'close'):
+                resp.close()
+        except Exception:
+            pass
+        try:
+            rh = {'User-Agent': SPOOF_AGENT, 'Accept': 'application/json'}
+            rh.update(auth_hdr)
+            requests.post(
+                f"{str(rec['ts_base']).rstrip('/')}/torrents",
+                json={'action': 'add', 'link': rec['magnet'], 'title': dl_name, 'poster': '', 'save_to_db': True},
+                headers=rh, timeout=15
+            )
+            time.sleep(2.0)
+            resp = _proxy_upstream_stream(
+                upstream_url, dl_name, f"ts_{tok}", stream_session,
+                extra_headers=auth_hdr, req_timeout=(45, 86400), head_timeout=25
+            )
+        except Exception:
+            pass
+    if request.method == 'HEAD':
+        if resp.status_code in (405, 501):
+            try:
+                if hasattr(resp, 'close'):
+                    resp.close()
+            except Exception:
+                pass
+            resp = Response('', status=200)
+            resp.headers['Accept-Ranges'] = 'bytes'
+            resp.headers['Cache-Control'] = 'private, no-transform'
+            disp_mode = 'inline' if request.args.get('inline') == '1' else 'attachment'
+            resp.headers['Content-Disposition'] = f'{disp_mode}; filename="{urllib.parse.quote(dl_name)}"'
+        if not resp.headers.get('Content-Length') and int(rec.get('size') or 0) > 0:
+            resp.headers['Content-Length'] = str(int(rec['size']))
+    return resp
+
+@app.route('/ts_del/<del_tok>', methods=['GET', 'HEAD', 'POST'])
+def serve_ts_del(del_tok):
+    del_tok = re.sub(r'[^a-zA-Z0-9_-]', '', str(del_tok or ''))
+    ua = request.headers.get('User-Agent', '')
+    purpose = (request.headers.get('Purpose') or request.headers.get('Sec-Purpose') or '').lower()
+    is_prefetch = (request.method == 'HEAD') or ('prefetch' in purpose) or bool(re.search(r'(?:TelegramBot|WhatsApp|Discordbot|Slackbot|Twitterbot|facebookexternalhit|vkShare|LinkedInBot|Googlebot)', ua, re.I))
+    if is_prefetch:
+        return Response(
+            "<html><body style='background:#0a0c10;color:#e2e8f0;font-family:system-ui,sans-serif;text-align:center;padding:40px'><h3>TorrServer Delete Link Ready</h3><p>Open in browser to permanently delete files from source server.</p></body></html>",
+            status=200, mimetype='text/html'
+        )
+    ok_rem, info_rem, rec = _ts_delete_by_token(del_tok, pop_record=True)
+    if not rec:
+        return Response(
+            "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>Already Deleted</title><style>body{background:#0a0c10;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0}.box{background:#14171f;border:1px solid #334155;border-radius:12px;padding:28px;max-width:460px;width:90%;text-align:center}</style></head><body><div class='box'><h3>ℹ️ Already Deleted or Expired</h3><p style='color:#94a3b8'>This torrent has already been removed or auto-deleted after 24 hours.</p></div></body></html>",
+            status=200, mimetype='text/html'
+        )
+    t_name = html_lib.escape(str(rec.get('title') or 'Torrent'))
+    n_cnt = len(rec.get('toks') or [])
+    _log_event(f"TorrServer manual delete triggered via /ts_del for '{rec.get('title','')}' (ok={ok_rem}): {info_rem}")
+    if ok_rem:
+        html_ok = f"<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>Deleted from Source Server</title><style>body{{background:#0a0c10;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0}}.box{{background:#062e24;border:1px solid #10b981;border-radius:12px;padding:28px;max-width:480px;width:90%;text-align:center}}</style></head><body><div class='box'><h2>🗑️ Deleted Completely!</h2><p><b>{t_name}</b> ({n_cnt} file proxy link{'s' if n_cnt != 1 else ''}) removed from active TorrServer <code>ipports</code> &amp; VPS proxy.</p></div></body></html>"
+        return Response(html_ok, status=200, mimetype='text/html')
+    err_s = html_lib.escape(', '.join(info_rem) if isinstance(info_rem, list) else str(info_rem))
+    html_warn = f"<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>VPS Links Removed</title><style>body{{background:#0a0c10;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0}}.box{{background:#2e2006;border:1px solid #f59e0b;border-radius:12px;padding:28px;max-width:480px;width:90%;text-align:center}}</style></head><body><div class='box'><h3>⚠️ VPS Links Removed</h3><p>Proxy links for <b>{t_name}</b> were deleted, but remote TorrServer delete returned: <code>{err_s}</code></p></div></body></html>"
+    return Response(html_warn, status=200, mimetype='text/html')
+
 def _tg_load_conf():
     default = {
         'enabled': True, 'bot_token': '', 'chat_id': '', 'public_base_url': '',
         'default_engine': 'multi', 'max_upload_mb': 45, 'bot_username': '', 'pair_code': '',
         'api_id': '', 'api_hash': '', 'mt_session': '',
         'auto_extract': False, 'daily_digest': False, 'server_linked': False,
-        'allowed_chats': [], 'users': {},
+        'allowed_chats': [], 'users': {}, 'torrserver_hosts': [],
         'alerts': {'downloads': True, 'low_disk': True, 'vpn': True, 'boot': True}
     }
     try:
@@ -8331,7 +8713,24 @@ def _tg_load_conf():
         default['allowed_chats'] = []
     if not isinstance(default.get('users'), dict):
         default['users'] = {}
+    if not isinstance(default.get('torrserver_hosts'), list):
+        default['torrserver_hosts'] = []
     return default
+
+def _tg_is_admin(c, chat_id):
+    scid = str(chat_id or '').strip()
+    if not scid:
+        return False
+    prim = str((c or {}).get('chat_id') or '').strip()
+    if prim and scid == prim:
+        return True
+    users = (c or {}).get('users') if isinstance((c or {}).get('users'), dict) else {}
+    u = users.get(scid)
+    if isinstance(u, dict) and u.get('role') == 'admin':
+        return True
+    if not prim and not any(isinstance(v, dict) and v.get('role') == 'admin' for v in users.values()):
+        return True
+    return False
 
 def _tg_get_auth_chats(c=None):
     conf = c if c is not None else _tg_load_conf()
@@ -8436,6 +8835,7 @@ def _tg_sync_menu(tok):
             {'command': 'e6', 'description': '6: Google Drive Swarm (GDrive + VPS)'},
             {'command': 'e7', 'description': '7: Mega.nz Upload (Mega + VPS links)'},
             {'command': 'mega', 'description': '7: Upload URL/file to Mega.nz or DL link'},
+            {'command': 'ipports', 'description': 'Manage TorrServer public ip:port hosts'},
             {'command': 'cancel', 'description': 'Cancel all running tasks & partial files'},
             {'command': 'dl', 'description': 'Get file in chat (<=45MB) or direct link'},
             {'command': 'help', 'description': 'Show all commands & usage'},
@@ -9086,6 +9486,248 @@ def _tg_launch_engine(token, chat_id, url, eng, edit_msg_id=None):
     if mid:
         threading.Thread(target=_tg_live_progress_loop, args=(token, chat_id, mid, fid, False), daemon=True).start()
 
+def _tg_run_torrserver_magnet(token, chat_id, mag_url):
+    hosts = _ts_get_hosts()
+    if not hosts:
+        _tg_prompt_engine_picker(token, chat_id, mag_url)
+        return
+    dn_hint = ''
+    try:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(mag_url).query)
+        if qs.get('dn'):
+            dn_hint = urllib.parse.unquote_plus(qs['dn'][0]).strip()
+    except Exception:
+        pass
+    hash_hint = _ts_extract_magnet_hash(mag_url)
+    st_res = _tg_api(token, 'sendMessage', {
+        'chat_id': chat_id,
+        'text': '🧲 Connecting to TorrServer & adding magnet...\n⏳ process 1 - connecting...',
+        'disable_web_page_preview': True
+    }, timeout=12)
+    mid = (st_res.get('result') or {}).get('message_id')
+
+    def _set_status(msg_txt):
+        if mid:
+            _tg_api(token, 'editMessageText', {
+                'chat_id': chat_id, 'message_id': mid,
+                'text': msg_txt, 'disable_web_page_preview': True
+            }, timeout=12)
+        else:
+            _tg_api(token, 'sendMessage', {
+                'chat_id': chat_id, 'text': msg_txt, 'disable_web_page_preview': True
+            }, timeout=12)
+
+    selected_host = None
+    t_hash = ''
+    t_title = dn_hint or 'Torrent'
+    t_info = {}
+    errs = []
+    for entry in hosts:
+        base_ts = entry['base_url'].rstrip('/')
+        safe_ok, safe_err = _is_safe_public_url(base_ts, allow_stream_schemes=False)
+        if not safe_ok:
+            errs.append(f"{entry['host_port']}: {safe_err}")
+            continue
+        hdrs = {'User-Agent': SPOOF_AGENT, 'Accept': 'application/json'}
+        hdrs.update(_ts_auth_headers(entry))
+        try:
+            r_add = requests.post(
+                f"{base_ts}/torrents",
+                json={'action': 'add', 'link': mag_url, 'title': dn_hint, 'poster': '', 'save_to_db': True},
+                headers=hdrs, timeout=25
+            )
+            if r_add.status_code == 401:
+                errs.append(f"{entry['host_port']}: HTTP 401 Unauthorized")
+                continue
+            if r_add.status_code >= 400:
+                errs.append(f"{entry['host_port']}: HTTP {r_add.status_code}")
+                continue
+            try:
+                j_add = r_add.json()
+            except Exception:
+                j_add = {}
+            if isinstance(j_add, dict):
+                t_info = j_add
+                t_hash = str(j_add.get('hash') or hash_hint or '').strip().lower()
+                t_title = str(j_add.get('title') or j_add.get('name') or t_title).strip() or t_title
+            else:
+                t_hash = hash_hint
+            if not t_hash:
+                errs.append(f"{entry['host_port']}: Missing infohash in TorrServer response")
+                continue
+            selected_host = entry
+            break
+        except Exception as ex_add:
+            errs.append(f"{entry['host_port']}: {str(ex_add)[:90]}")
+
+    if not selected_host:
+        _set_status("❌ TorrServer Process 1 failed:\n" + "\n".join(errs or ["No reachable TorrServer host"]))
+        return
+
+    _set_status("✅ process 1 - done\n⏳ process 2 - opening details & fetching files...")
+    base_ts = selected_host['base_url'].rstrip('/')
+    hdrs = {'User-Agent': SPOOF_AGENT, 'Accept': 'application/json'}
+    hdrs.update(_ts_auth_headers(selected_host))
+    files = _ts_parse_file_stats(t_info)
+    if not files:
+        deadline = time.time() + 90.0
+        attempt = 0
+        while time.time() < deadline:
+            attempt += 1
+            try:
+                r_get = requests.post(
+                    f"{base_ts}/torrents",
+                    json={'action': 'get', 'hash': t_hash},
+                    headers=hdrs, timeout=15
+                )
+                if r_get.status_code == 200:
+                    try:
+                        jg = r_get.json()
+                    except Exception:
+                        jg = {}
+                    if isinstance(jg, dict):
+                        t_title = str(jg.get('title') or jg.get('name') or t_title).strip() or t_title
+                        cand_files = _ts_parse_file_stats(jg)
+                        if cand_files:
+                            files = cand_files
+                            break
+            except Exception:
+                pass
+            time.sleep(1.5 if attempt <= 10 else 2.5)
+    else:
+        try:
+            r_get = requests.post(
+                f"{base_ts}/torrents",
+                json={'action': 'get', 'hash': t_hash},
+                headers=hdrs, timeout=12
+            )
+            if r_get.status_code == 200:
+                jg = r_get.json()
+                if isinstance(jg, dict):
+                    t_title = str(jg.get('title') or jg.get('name') or t_title).strip() or t_title
+                    cand_files = _ts_parse_file_stats(jg)
+                    if cand_files:
+                        files = cand_files
+        except Exception:
+            pass
+
+    if not files:
+        _set_status(
+            "✅ process 1 - done\n"
+            "❌ process 2 failed — torrent details/files timed out (0 seeders or slow DHT).\n"
+            f"📦 {t_title}\n"
+            "💡 Try again shortly or run /e14 <magnet> for Aria2 disk download."
+        )
+        return
+
+    _set_status(
+        "✅ process 1 - done\n"
+        "✅ process 2 - done\n"
+        f"⏳ process 3 - copying {len(files)} link(s) to VPS Cloudflare proxy..."
+    )
+
+    cf_base = _get_public_base(wait_cf=True)
+    now_ts = time.time()
+    exp_ts = now_ts + TS_LINK_TTL
+    del_tok = uuid.uuid4().hex[:14]
+    built = []
+    created_toks = []
+    total_bytes = 0
+    mag_store = mag_url if len(mag_url) <= 2048 else ''
+    with ts_links_lock:
+        ts_map = _ts_links_load()
+        for fobj in files:
+            f_id = int(fobj['id'])
+            raw_path = str(fobj['path'] or f"file_{f_id}").replace('\\', '/')
+            dl_name = os.path.basename(raw_path.rstrip('/')) or f"file_{f_id}.bin"
+            safe_name = re.sub(r'[^a-zA-Z0-9._-]', '_', dl_name) or 'file.bin'
+            f_size = int(fobj.get('length') or 0)
+            total_bytes += max(0, f_size)
+            upstream_url = f"{base_ts}/stream/{urllib.parse.quote(dl_name)}?link={t_hash}&index={f_id}&play"
+            tok = uuid.uuid4().hex[:12]
+            created_toks.append(tok)
+            ts_map[tok] = {
+                'ts_base': base_ts,
+                'auth_user': selected_host.get('username', ''),
+                'auth_pass': selected_host.get('password', ''),
+                'hash': t_hash,
+                'index': f_id,
+                'name': dl_name,
+                'rel_path': raw_path,
+                'size': f_size,
+                'upstream_url': upstream_url,
+                'magnet': mag_store,
+                'del_tok': del_tok,
+                'created_at': now_ts,
+                'expires_at': exp_ts,
+            }
+            dl_url = f"{cf_base}/ts_dl/{tok}/{urllib.parse.quote(safe_name)}"
+            built.append((raw_path.lstrip('/') or dl_name, f_size, dl_url))
+        _ts_links_save(ts_map)
+        del_map = _ts_deletes_load()
+        del_map[del_tok] = {
+            'hash': t_hash,
+            'title': t_title,
+            'ts_base': base_ts,
+            'auth_user': selected_host.get('username', ''),
+            'auth_pass': selected_host.get('password', ''),
+            'toks': created_toks,
+            'created_at': now_ts,
+            'expires_at': exp_ts,
+        }
+        _ts_deletes_save(del_map)
+
+    del_url = f"{cf_base}/ts_del/{del_tok}"
+    del_notice = f"⏳ File auto-delete in 24 hours or delete now using:\n🗑️ {del_url}"
+
+    _set_status(
+        "✅ process 1 - done\n"
+        "✅ process 2 - done\n"
+        "✅ process 3 - done\n\n"
+        f"📦 {t_title}\n"
+        f"📁 Files: {len(built)} | 💾 {fmt_bytes(total_bytes)}\n"
+        "☁️ All download links copied to VPS Cloudflare proxy ⬇️"
+    )
+
+    n_files = len(built)
+    blocks = []
+    for idx_i, (rpath, fsz, d_url) in enumerate(built, 1):
+        sz_lbl = fmt_bytes(fsz) if fsz > 0 else 'Stream'
+        if n_files == 1:
+            blk = f"📄 {rpath} ({sz_lbl})\n⬇ Download (Resume Ready):\n{d_url}"
+        else:
+            blk = f"{idx_i}/{n_files}. 📄 {rpath} ({sz_lbl})\n⬇ {d_url}"
+        blocks.append(blk)
+
+    chunks = []
+    cur_chunk = []
+    cur_len = 0
+    hdr_line = f"🎬 TorrServer Links ({n_files} file{'s' if n_files != 1 else ''}) — {t_title}:\n"
+    for b_txt in blocks:
+        add_len = len(b_txt) + 2
+        limit = 3100 if chunks else (3100 - len(hdr_line))
+        if cur_chunk and (cur_len + add_len > limit):
+            chunks.append('\n\n'.join(cur_chunk))
+            cur_chunk = [b_txt]
+            cur_len = add_len
+        else:
+            cur_chunk.append(b_txt)
+            cur_len += add_len
+    if cur_chunk:
+        chunks.append('\n\n'.join(cur_chunk))
+
+    for c_idx, ch in enumerate(chunks):
+        txt_out = (hdr_line + '\n' + ch) if c_idx == 0 else f"📁 Continued ({c_idx + 1}/{len(chunks)}):\n\n{ch}"
+        if c_idx == len(chunks) - 1:
+            txt_out += f"\n\n{del_notice}"
+        _tg_api(token, 'sendMessage', {
+            'chat_id': chat_id,
+            'text': txt_out[:4090],
+            'disable_web_page_preview': True
+        }, timeout=12)
+        if c_idx + 1 < len(chunks):
+            time.sleep(0.18)
+
 def _tg_prompt_engine_picker(token, chat_id, url):
     if url.startswith('magnet:'):
         pass
@@ -9114,18 +9756,20 @@ def _tg_prompt_engine_picker(token, chat_id, url):
             [{'text': '7️⃣ Download from Mega.nz (Mega + VPS Link)', 'callback_data': f'tg_pick:{pid}:mega'}],
             [{'text': '❌ Cancel Prompt', 'callback_data': f'tg_pick:{pid}:cancel'}]
         ]}
+    ts_tip = ""
     if url.startswith('magnet:'):
         kb = {'inline_keyboard': [
             [{'text': '8️⃣ Start E14: Aria2 16-Thr Downloader', 'callback_data': f'tg_pick:{pid}:aria2'}],
             [{'text': '❌ Cancel Prompt', 'callback_data': f'tg_pick:{pid}:cancel'}]
         ]}
+        ts_tip = "\n\n💡 TorrServer tip: Run `add ipports <ip:port>` to auto-stream & proxy multi-file magnets!"
     _tg_api(token, 'sendMessage', {
         'chat_id': chat_id,
         'text': (
             f"🔗 Link received:\n{url[:240]}\n\n"
             f"Tap a button or reply 1–8:\n"
             f"1=E1 Disk | 2=E2 Proxy | 3=E3 Multi | 4=E4 Swarm\n"
-            f"5=GDrive Direct | 6=GDrive Swarm | 7=Mega.nz Upload | 8=E14 Aria2"
+            f"5=GDrive Direct | 6=GDrive Swarm | 7=Mega.nz Upload | 8=E14 Aria2{ts_tip}"
         ),
         'reply_markup': kb,
         'disable_web_page_preview': True
@@ -9453,8 +10097,9 @@ def _tg_handle_command(token, chat_id, text, msg_id=None):
 
     # #83 Home Daily Expense Tracker ('paid' + monthly sum from date 1)
     chat_s = str(chat_id)
-    in_paid = _tg_paid_mode.get(chat_s, 0) > time.time()
-    looks_like_expense = bool(re.match(r'^(?:paid\b|rs\.?\s*\d|₹\s*\d|inr\s*\d)', cmd_full.strip(), re.I)) and ('://' not in cmd_full)
+    is_link_or_ts = ('://' in cmd_full) or bool(re.search(r'(?:^|\s)magnet:\?|\b(?:ipports?|torrserver)\b', cmd_full, re.I))
+    in_paid = (_tg_paid_mode.get(chat_s, 0) > time.time()) and (not is_link_or_ts)
+    looks_like_expense = bool(re.match(r'^(?:paid\b|rs\.?\s*\d|₹\s*\d|inr\s*\d)', cmd_full.strip(), re.I)) and (not is_link_or_ts)
     if cmd in ('paid', '/paid') and not arg:
         _tg_paid_mode[chat_s] = time.time() + 1800
         _, _, cur_tot = _expenses_month_summary()
@@ -9568,6 +10213,8 @@ def _tg_handle_command(token, chat_id, text, msg_id=None):
             "/mega <url_or_name> — Upload URL/file to Mega.nz -> Mega + VPS Links\n"
             "/extract [on|off|file] — Toggle auto-extract or extract archive\n"
             "/daily [auto on|off] — Daily traffic, storage & expense digest\n"
+            "add ipports <ip:port> — Connect TorrServer for instant magnet links\n"
+            "replace ipports / remove ipports / ipports — Update TorrServer hosts\n"
             "paid — Home monthly expense mode (`Rs.500 spends in grocery`)\n"
             "/expenses & /paid_undo — Monthly spending ledger\n"
             "/status | /cancel | /dl <name> | /paste <text> | /clean"
@@ -9788,9 +10435,176 @@ def _tg_handle_command(token, chat_id, text, msg_id=None):
         _tg_launch_engine(token, chat_id, arg, eng)
         return
 
-    m_url = re.search(r'((?:https?|rtmps?|rtsp)://\S+|magnet:\?xt=urn:\S+)', cmd_full, re.I)
+    # TorrServer MatriX ip:port host management (add/remove/replace/list ipports)
+    ts_op, ts_rest = None, ''
+    arg_parts = arg.split(None, 1) if arg else []
+    arg0 = arg_parts[0].lower() if arg_parts else ''
+    arg1 = arg_parts[1].strip() if len(arg_parts) > 1 else ''
+    if cmd in ('add', '/add', 'set', '/set') and arg0 in ('ipports', 'ipport', 'torrserver'):
+        ts_op, ts_rest = 'add', arg1
+    elif cmd in ('/add_ipports', '/addipports', 'add_ipports', 'addipports'):
+        ts_op, ts_rest = 'add', arg
+    elif cmd in ('remove', '/remove', 'del', '/del', 'rm', '/rm', 'delete', '/delete') and arg0 in ('ipports', 'ipport', 'torrserver'):
+        ts_op, ts_rest = 'remove', arg1
+    elif cmd in ('/remove_ipports', '/removeipports', 'remove_ipports', 'removeipports', '/del_ipports', 'del_ipports'):
+        ts_op, ts_rest = 'remove', arg
+    elif cmd in ('replace', '/replace', 'update', '/update', 'swap', '/swap') and arg0 in ('ipports', 'ipport', 'torrserver'):
+        ts_op, ts_rest = 'replace', arg1
+    elif cmd in ('/replace_ipports', '/replaceipports', 'replace_ipports', 'replaceipports'):
+        ts_op, ts_rest = 'replace', arg
+    elif cmd in ('ipports', '/ipports', 'ipport', '/ipport', 'torrserver', '/torrserver') or (cmd in ('list', '/list', 'show', '/show') and arg0 in ('ipports', 'ipport', 'torrserver')):
+        ts_op, ts_rest = 'list', (arg1 if cmd in ('list', '/list', 'show', '/show') else arg)
+        sub_p = ts_rest.split(None, 1) if ts_rest else []
+        if sub_p and sub_p[0].lower() in ('add', 'remove', 'del', 'rm', 'replace', 'update', 'swap'):
+            s0 = sub_p[0].lower()
+            ts_rest = sub_p[1].strip() if len(sub_p) > 1 else ''
+            ts_op = 'add' if s0 == 'add' else ('remove' if s0 in ('remove', 'del', 'rm') else 'replace')
+
+    if ts_op:
+        conf_ts = _tg_load_conf()
+        if ts_op == 'list':
+            hosts = _ts_get_hosts(conf_ts)
+            if not hosts:
+                _tg_api(token, 'sendMessage', {
+                    'chat_id': chat_id,
+                    'text': "ℹ️ No TorrServer ipports configured yet.\n\nUse:\n• add ipports 185.114.178.159:8090\n• replace ipports <new_ip:port>\n• remove ipports"
+                })
+                return
+            lines = [f"🌐 Configured TorrServer ipports ({len(hosts)}):"]
+            for i_h, h_it in enumerate(hosts, 1):
+                auth_lbl = " 🔒auth" if (h_it.get('username') or h_it.get('password')) else ""
+                lines.append(f"{i_h}. {h_it['host_port']}{auth_lbl}")
+            lines.append("\nCommands:\n• add ipports <ip:port>\n• replace ipports [old] <new_ip:port>\n• remove ipports [ip:port]")
+            _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': '\n'.join(lines), 'disable_web_page_preview': True})
+            return
+
+        if not _tg_is_admin(conf_ts, chat_id):
+            _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': '🔒 Admin access required to modify TorrServer ipports.'})
+            return
+
+        if ts_op == 'add':
+            if not ts_rest:
+                _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': 'Usage: add ipports <ip:port> (e.g. add ipports 185.114.178.159:8090)'})
+                return
+            entry, p_err = _ts_parse_host_spec(ts_rest.split()[0])
+            if not entry:
+                _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': f"❌ Invalid ipports: {p_err}"})
+                return
+            _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': f"⏳ Checking TorrServer at {entry['host_port']}...", 'disable_web_page_preview': True})
+            ok_ts, info_ts = _ts_probe_host(entry)
+            if not ok_ts:
+                _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': f"❌ Connection check failed for {entry['host_port']}: {info_ts}"})
+                return
+            cur_hosts = [h for h in _ts_get_hosts(conf_ts) if h['id'] != entry['id']]
+            cur_hosts.insert(0, entry)
+            conf_ts['torrserver_hosts'] = cur_hosts
+            _tg_save_conf(conf_ts)
+            _log_event(f"TorrServer ipports added by chat {chat_id}: {entry['host_port']} ({info_ts})")
+            _tg_api(token, 'sendMessage', {
+                'chat_id': chat_id,
+                'text': f"✅ ipports added: {entry['host_port']}\n🖥️ VPS Check: OK ({info_ts})\n🧲 Send any magnet link to auto-run TorrServer -> Cloudflare Proxy!",
+                'disable_web_page_preview': True
+            })
+            return
+
+        if ts_op == 'remove':
+            hosts = _ts_get_hosts(conf_ts)
+            if not hosts:
+                _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': 'ℹ️ No TorrServer ipports configured.'})
+                return
+            target_rem = ts_rest.strip().lower().rstrip('/')
+            if not target_rem:
+                removed_hps = [h['host_port'] for h in hosts]
+                conf_ts['torrserver_hosts'] = []
+                _tg_save_conf(conf_ts)
+                _log_event(f"TorrServer ipports removed all by chat {chat_id}: {', '.join(removed_hps)}")
+                _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': f"✅ ipports removed ({', '.join(removed_hps)})"})
+                return
+            t_clean = re.sub(r'^https?://', '', target_rem)
+            kept, removed_hps = [], []
+            for h in hosts:
+                hp_l = h['host_port'].lower()
+                if target_rem in (hp_l, h['id'].lower(), h['base_url'].lower()) or t_clean in (hp_l, hp_l.split(':')[0]):
+                    removed_hps.append(h['host_port'])
+                else:
+                    kept.append(h)
+            if not removed_hps:
+                _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': f"ℹ️ No matching TorrServer host found for: {ts_rest}"})
+                return
+            conf_ts['torrserver_hosts'] = kept
+            _tg_save_conf(conf_ts)
+            _log_event(f"TorrServer ipports removed by chat {chat_id}: {', '.join(removed_hps)}")
+            _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': f"✅ ipports removed ({', '.join(removed_hps)})"})
+            return
+
+        if ts_op == 'replace':
+            toks = [t.strip() for t in ts_rest.split() if t.strip()]
+            if not toks:
+                _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': 'Usage: replace ipports <new_ip:port> or replace ipports <old_ip:port> <new_ip:port>'})
+                return
+            old_spec = toks[0] if len(toks) >= 2 else ''
+            new_spec = toks[1] if len(toks) >= 2 else toks[0]
+            new_entry, p_err = _ts_parse_host_spec(new_spec)
+            if not new_entry:
+                _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': f"❌ Invalid replacement ipports: {p_err}"})
+                return
+            _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': f"⏳ Checking replacement TorrServer at {new_entry['host_port']}...", 'disable_web_page_preview': True})
+            ok_ts, info_ts = _ts_probe_host(new_entry)
+            if not ok_ts:
+                _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': f"❌ Replacement check failed for {new_entry['host_port']}: {info_ts}"})
+                return
+            hosts = _ts_get_hosts(conf_ts)
+            if not old_spec:
+                old_lbl = ', '.join(h['host_port'] for h in hosts) or 'none'
+                conf_ts['torrserver_hosts'] = [new_entry]
+            else:
+                old_l = old_spec.lower().rstrip('/')
+                old_clean = re.sub(r'^https?://', '', old_l)
+                new_list = []
+                matched_old = False
+                old_lbl = old_spec
+                for h in hosts:
+                    hp_l = h['host_port'].lower()
+                    if not matched_old and (old_l in (hp_l, h['id'].lower(), h['base_url'].lower()) or old_clean in (hp_l, hp_l.split(':')[0])):
+                        old_lbl = h['host_port']
+                        new_list.append(new_entry)
+                        matched_old = True
+                    elif h['id'] != new_entry['id']:
+                        new_list.append(h)
+                if not matched_old:
+                    _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': f"⚠️ Old host not found in ipports: {old_spec}"})
+                    return
+                conf_ts['torrserver_hosts'] = new_list
+            _tg_save_conf(conf_ts)
+            _log_event(f"TorrServer ipports replaced by chat {chat_id}: {old_lbl} -> {new_entry['host_port']} ({info_ts})")
+            _tg_api(token, 'sendMessage', {
+                'chat_id': chat_id,
+                'text': f"✅ ipports replaced: {old_lbl} -> {new_entry['host_port']}\n🖥️ VPS Check: OK ({info_ts})",
+                'disable_web_page_preview': True
+            })
+            return
+
+    if cmd in ('/magnet', 'magnet', '/ts', 'ts'):
+        if not arg:
+            _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': 'Usage: /magnet <magnet:?xt=urn:btih:...>'})
+            return
+        m_mag = re.search(r'(magnet:\?\S+)', arg, re.I)
+        if not m_mag:
+            _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': 'Please provide a valid magnet:? link.'})
+            return
+        if _ts_get_hosts():
+            threading.Thread(target=_tg_run_torrserver_magnet, args=(token, chat_id, m_mag.group(1)), daemon=True).start()
+        else:
+            _tg_prompt_engine_picker(token, chat_id, m_mag.group(1))
+        return
+
+    m_url = re.search(r'((?:https?|rtmps?|rtsp)://\S+|magnet:\?\S+)', cmd_full, re.I)
     if m_url:
-        _tg_prompt_engine_picker(token, chat_id, m_url.group(1))
+        u_found = m_url.group(1)
+        if u_found.lower().startswith('magnet:') and _ts_get_hosts():
+            threading.Thread(target=_tg_run_torrserver_magnet, args=(token, chat_id, u_found), daemon=True).start()
+            return
+        _tg_prompt_engine_picker(token, chat_id, u_found)
         return
     _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': 'Unknown command or URL. Send any http/https/magnet link or /help.'})
 
@@ -9986,6 +10800,7 @@ Send File/Video/Photo  — Generates 7-day Resume-Ready Cloudflare Link + Drive/
 /mega &lt;url or name&gt;    — Upload URL or local file to Mega.nz -&gt; Mega + VPS Links
 /extract [on|off|file] — Toggle auto-extract on completion or unpack archive
 /daily [auto on|off]   — Daily traffic, disk &amp; monthly expense digest
+add ipports &lt;ip:port&gt;  — Auto TorrServer magnet proxy (replace / remove / ipports)
 paid                   — Home Daily Expense Tracker (`Rs.500 spends in grocery` summed from 1st)
 /expenses &amp; /paid_undo — View or undo this month spending ledger
 /status | /cancel | /e1..e14 | /mega | /dl | /paste | /clean</pre></div><script>
@@ -10183,6 +10998,10 @@ def api_tg_config():
             safe['pair_code'] = DASH_PASS
             safe['pair_link'] = f"https://t.me/{bu}?start={urllib.parse.quote(DASH_PASS)}" if bu else ''
             safe['user_list'] = list((c.get('users') or {}).values())
+            safe['torrserver_hosts'] = [
+                {'host_port': h.get('host_port', ''), 'has_auth': bool(h.get('username') or h.get('password'))}
+                for h in _ts_get_hosts(c)
+            ]
             if safe.get('api_hash') and len(str(safe['api_hash'])) > 8:
                 ah = str(safe['api_hash'])
                 safe['api_hash'] = ah[:4] + '...' + ah[-4:]
