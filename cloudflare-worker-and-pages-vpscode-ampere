@@ -243,6 +243,10 @@ if [ "$ACTION_CMD" = "diag" ]; then
                 timeout 180 sudo BUILDKIT_PROGRESS=plain DOCKER_BUILDKIT=1 docker compose build engine 2>&1 | tail -n 180 || true
                 echo ""
             fi
+            echo "=== ENGINE RUNTIME BINARIES & TUNNEL CHECK ==="
+            sudo docker compose exec -T engine sh -c 'for b in cloudflared megatools mega-login ffmpeg aria2c; do printf "  %s: %s\n" "$b" "$(command -v "$b" 2>/dev/null || echo MISSING)"; done; python3 -c "import Crypto; print(\"  pycryptodome: OK\")" 2>&1 || echo "  pycryptodome: MISSING"' 2>&1 || true
+            curl -fsS --max-time 4 http://127.0.0.1/api/tunnel/status 2>&1 | sed -E 's/"/ /g' || true
+            echo ""
             for svc in engine nginx vpn; do
                 echo "=== CONTAINER LOGS: $svc (tail 80) ==="
                 sudo docker compose logs --tail=80 "$svc" 2>&1 || true
@@ -466,10 +470,12 @@ WG_DEFAULT_DNS=1.1.1.1,8.8.8.8
 WG_PERSISTENT_KEEPALIVE=25
 WGEOF
     if [ -n "$WG_HASH_LINE" ]; then
-        printf 'PASSWORD_HASH=%s\n' "$WG_HASH_LINE" >> vpn/wg.env
+        printf "PASSWORD_HASH='%s'\n" "$WG_HASH_LINE" >> vpn/wg.env
     else
         printf 'PASSWORD=%s\n' "$DASH_PASS" >> vpn/wg.env
     fi
+elif [ -f vpn/wg.env ]; then
+    sed -i -E 's|^PASSWORD_HASH=([$][^'\''[:space:]]*)[[:space:]]*$|PASSWORD_HASH='\''\1'\''|' vpn/wg.env 2>/dev/null || true
 fi
 umask 022
 
@@ -681,6 +687,29 @@ http {
         location /downloads_internal/ {
             internal;
             alias /downloads/;
+            gzip off;
+            sendfile on;
+            etag on;
+            max_ranges 0;
+            add_header Accept-Ranges "bytes" always;
+            add_header Cache-Control "private, no-transform" always;
+        }
+        location ~ ^/(tg_dl|stream|gofile_stream|drive_folder_dl)/ {
+            proxy_pass http://engine:8080;
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header Range $http_range;
+            proxy_set_header If-Range $http_if_range;
+            proxy_hide_header Pragma;
+            proxy_hide_header Expires;
+            gzip off;
+            proxy_request_buffering off;
+            proxy_buffering off;
+            proxy_read_timeout 86400s;
+            proxy_send_timeout 86400s;
+            add_header Cache-Control "private, no-transform" always;
         }
         location /ariang/ {
             auth_request /_auth_dash;
@@ -846,7 +875,7 @@ def run_aria2():
         "--max-connection-per-server=16", "--split=16", "--min-split-size=1M",
         "--piece-length=1M", "--allow-overwrite=true", "--auto-file-renaming=false",
         "--continue=true", "--max-overall-download-limit=0", "--max-overall-upload-limit=0",
-        "--file-allocation=none", "--disk-cache=16M", "--summary-interval=0", "--daemon=false"
+        "--file-allocation=none", "--disk-cache=16M", "--disable-ipv6=true", "--summary-interval=0", "--daemon=false"
     ]
     if ARIA2_SECRET:
         cmd.append(f"--rpc-secret={ARIA2_SECRET}")
@@ -1555,7 +1584,7 @@ def _mega_py_ensure_dir(sid, master_key, remote_dir):
     for n in nodes:
         if n.get('t') == 1 and ':' in str(n.get('k', '')):
             try:
-                ek_s = str(n['k']).split(':', 1)[1]
+                ek_s = str(n['k']).split('/')[0].split(':', 1)[-1]
                 fk = _mega_decrypt_key_a32(_mega_b64_to_a32(ek_s), master_key)
                 attr = _mega_py_decrypt_attr(_mega_b64_decode(n.get('a', '')), fk[:4])
                 dec_folders.append((n['h'], n.get('p', ''), attr.get('n', '')))
@@ -1579,73 +1608,128 @@ def _mega_py_ensure_dir(sid, master_key, remote_dir):
             return cur, ''
     return cur, ''
 
-def _mega_py_upload(fp, remote_dir='/MediaEngine'):
+def _mega_py_err_text(code):
+    err_map = {
+        -2: 'Invalid Mega API arguments (-2)',
+        -3: 'Mega server temporarily busy (-3)',
+        -4: 'Mega rate limit exceeded (-4)',
+        -6: 'Mega quota exceeded or file blocked (-6)',
+        -9: 'Mega session/account unauthorized (-9) — reconnect in Engine 7',
+        -11: 'Mega access denied (-11)',
+        -15: 'Mega session expired (-15) — reconnect in Engine 7',
+        -16: 'Mega account restricted/blocked (-16)',
+        -17: 'Mega storage quota full (-17)',
+        -18: 'Mega resource temporarily unavailable (-18)'
+    }
+    return err_map.get(code, f'Mega API error ({code})')
+
+def _mega_py_upload(fp, remote_dir='/MediaEngine', progress_cb=None):
     AES, Counter = _mega_crypto(optional=True)
     if not AES or not Counter:
         return False, 'pycryptodome missing'
     sess, err = _mega_py_session()
     if not sess:
         return False, err
-    sid, master_key = sess['sid'], sess['master_key']
     bn = os.path.basename(fp)
-    dest_h, derr = _mega_py_ensure_dir(sid, master_key, remote_dir)
-    if not dest_h:
-        return False, derr
     file_size = os.path.getsize(fp)
-    ul_res = _mega_api_req({'a': 'u', 's': file_size}, sid=sid)
-    if not isinstance(ul_res, dict) or not ul_res.get('p'):
-        return False, f'Mega upload quota/URL error ({ul_res})'
-    ul_url = ul_res['p']
-    ul_key = [secrets.randbits(32) for _ in range(6)]
-    k_str = _mega_a32_to_str(ul_key[:4])
-    ctr = Counter.new(128, initial_value=((ul_key[4] << 32) + ul_key[5]) << 64)
-    aes_ctr = AES.new(k_str, AES.MODE_CTR, counter=ctr)
-    mac_str = b'\x00' * 16
-    mac_enc = AES.new(k_str, AES.MODE_CBC, mac_str)
-    iv_str = _mega_a32_to_str([ul_key[4], ul_key[5], ul_key[4], ul_key[5]])
-    comp_handle = ''
-    with open(fp, 'rb') as f:
-        if file_size > 0:
-            for c_start, c_size in _mega_py_chunks(file_size):
-                chunk = f.read(c_size)
-                if not chunk:
-                    break
-                enc_blk = AES.new(k_str, AES.MODE_CBC, iv_str)
-                split_at = ((len(chunk) - 1) // 16) * 16
-                if split_at > 0:
-                    enc_blk.encrypt(chunk[:split_at])
-                last_blk = chunk[split_at:]
-                if len(last_blk) % 16:
-                    last_blk += b'\x00' * (16 - len(last_blk) % 16)
-                mac_str = mac_enc.encrypt(enc_blk.encrypt(last_blk))
-                enc_chunk = aes_ctr.encrypt(chunk)
-                up_r = requests.post(f"{ul_url}/{c_start}", data=enc_chunk, timeout=600)
-                if up_r.status_code != 200:
-                    return False, f'Mega chunk HTTP {up_r.status_code}'
+    for up_try in range(2):
+        sid, master_key = sess['sid'], sess['master_key']
+        dest_h, derr = _mega_py_ensure_dir(sid, master_key, remote_dir)
+        if not dest_h:
+            if up_try == 0 and ('-15' in str(derr) or '-9' in str(derr)):
+                c_tmp = _load_mega_creds()
+                if c_tmp.get('email') and c_tmp.get('password'):
+                    nsess, nerr = _mega_py_login(c_tmp['email'], c_tmp['password'], '')
+                    if nsess:
+                        _save_mega_creds(c_tmp['email'], c_tmp['password'], c_tmp.get('session', ''), nsess['sid'], _mega_a32_to_b64(nsess['master_key']))
+                        sess = nsess
+                        continue
+            return False, derr
+        ul_res = _mega_api_req({'a': 'u', 's': file_size}, sid=sid)
+        if ul_res in (-15, -9) and up_try == 0:
+            c_tmp = _load_mega_creds()
+            if c_tmp.get('email') and c_tmp.get('password'):
+                nsess, _ = _mega_py_login(c_tmp['email'], c_tmp['password'], '')
+                if nsess:
+                    _save_mega_creds(c_tmp['email'], c_tmp['password'], c_tmp.get('session', ''), nsess['sid'], _mega_a32_to_b64(nsess['master_key']))
+                    sess = nsess
+                    continue
+        if isinstance(ul_res, int):
+            return False, _mega_py_err_text(ul_res)
+        if not isinstance(ul_res, dict) or not ul_res.get('p'):
+            return False, f'Mega upload quota/URL error ({ul_res})'
+        ul_url = str(ul_res['p']).rstrip('/')
+        ul_key = [secrets.randbits(32) for _ in range(6)]
+        k_str = _mega_a32_to_str(ul_key[:4])
+        ctr = Counter.new(128, initial_value=((ul_key[4] << 32) + ul_key[5]) << 64)
+        aes_ctr = AES.new(k_str, AES.MODE_CTR, counter=ctr)
+        mac_str = b'\x00' * 16
+        mac_enc = AES.new(k_str, AES.MODE_CBC, mac_str)
+        iv_str = _mega_a32_to_str([ul_key[4], ul_key[5], ul_key[4], ul_key[5]])
+        comp_handle = ''
+        sent_bytes = 0
+        with open(fp, 'rb') as f:
+            if file_size > 0:
+                for c_start, c_size in _mega_py_chunks(file_size):
+                    chunk = f.read(c_size)
+                    if not chunk:
+                        break
+                    enc_blk = AES.new(k_str, AES.MODE_CBC, iv_str)
+                    split_at = ((len(chunk) - 1) // 16) * 16
+                    if split_at > 0:
+                        enc_blk.encrypt(chunk[:split_at])
+                    last_blk = chunk[split_at:]
+                    if len(last_blk) % 16:
+                        last_blk += b'\x00' * (16 - len(last_blk) % 16)
+                    mac_str = mac_enc.encrypt(enc_blk.encrypt(last_blk))
+                    enc_chunk = aes_ctr.encrypt(chunk)
+                    up_r = None
+                    for _retry_c in range(3):
+                        try:
+                            up_r = requests.post(f"{ul_url}/{c_start}", data=enc_chunk, timeout=600)
+                            if up_r.status_code == 200:
+                                break
+                        except Exception:
+                            time.sleep(1.5)
+                    if up_r is None or up_r.status_code != 200:
+                        return False, f"Mega chunk HTTP {up_r.status_code if up_r else 'timeout'}"
+                    comp_handle = up_r.text.strip()
+                    sent_bytes += len(chunk)
+                    if progress_cb:
+                        try:
+                            progress_cb(sent_bytes, file_size)
+                        except Exception:
+                            pass
+            else:
+                up_r = requests.post(f"{ul_url}/0", data=b'', timeout=60)
                 comp_handle = up_r.text.strip()
-        else:
-            up_r = requests.post(f"{ul_url}/0", data=b'', timeout=60)
-            comp_handle = up_r.text.strip()
-    if not comp_handle or comp_handle.startswith('-'):
-        return False, f'Mega upload finalize error ({comp_handle})'
-    fmac = _mega_str_to_a32(mac_str)
-    meta_mac = (fmac[0] ^ fmac[1], fmac[2] ^ fmac[3])
-    enc_attribs = _mega_b64_encode(_mega_py_encrypt_attr({'n': bn}, ul_key[:4]))
-    full_key = [
-        ul_key[0] ^ ul_key[4], ul_key[1] ^ ul_key[5],
-        ul_key[2] ^ meta_mac[0], ul_key[3] ^ meta_mac[1],
-        ul_key[4], ul_key[5], meta_mac[0], meta_mac[1]
-    ]
-    enc_key = _mega_a32_to_b64(_mega_encrypt_key_a32(full_key, master_key))
-    req_id = ''.join(secrets.choice('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789') for _ in range(10))
-    commit_r = _mega_api_req({'a': 'p', 't': dest_h, 'i': req_id, 'n': [{'h': comp_handle, 't': 0, 'a': enc_attribs, 'k': enc_key}]}, sid=sid)
-    if not isinstance(commit_r, dict) or not commit_r.get('f'):
-        return False, f'Mega node commit error ({commit_r})'
-    node_h = commit_r['f'][0]['h']
-    pub_h = _mega_api_req({'a': 'l', 'n': node_h}, sid=sid)
-    share_url = f"https://mega.nz/file/{pub_h}#{_mega_a32_to_b64(full_key)}" if isinstance(pub_h, str) and pub_h and not pub_h.startswith('-') else f"mega:{remote_dir}/{bn}"
-    _record_analytics('upload', 'mega', file_size, bn)
-    return True, {'url': share_url, 'remote_path': f"{remote_dir}/{bn}"}
+        if not comp_handle or comp_handle.startswith('-'):
+            try:
+                ec = int(comp_handle)
+                return False, _mega_py_err_text(ec)
+            except Exception:
+                return False, f'Mega upload finalize error ({comp_handle})'
+        fmac = _mega_str_to_a32(mac_str)
+        meta_mac = (fmac[0] ^ fmac[1], fmac[2] ^ fmac[3])
+        enc_attribs = _mega_b64_encode(_mega_py_encrypt_attr({'n': bn}, ul_key[:4]))
+        full_key = [
+            ul_key[0] ^ ul_key[4], ul_key[1] ^ ul_key[5],
+            ul_key[2] ^ meta_mac[0], ul_key[3] ^ meta_mac[1],
+            ul_key[4], ul_key[5], meta_mac[0], meta_mac[1]
+        ]
+        enc_key = _mega_a32_to_b64(_mega_encrypt_key_a32(full_key, master_key))
+        req_id = ''.join(secrets.choice('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789') for _ in range(10))
+        commit_r = _mega_api_req({'a': 'p', 't': dest_h, 'i': req_id, 'n': [{'h': comp_handle, 't': 0, 'a': enc_attribs, 'k': enc_key}]}, sid=sid)
+        if isinstance(commit_r, int):
+            return False, _mega_py_err_text(commit_r)
+        if not isinstance(commit_r, dict) or not commit_r.get('f'):
+            return False, f'Mega node commit error ({commit_r})'
+        node_h = commit_r['f'][0]['h']
+        pub_h = _mega_api_req({'a': 'l', 'n': node_h, 'i': req_id}, sid=sid)
+        share_url = f"https://mega.nz/file/{pub_h}#{_mega_a32_to_b64(full_key)}" if isinstance(pub_h, str) and pub_h and not pub_h.startswith('-') else f"mega:{remote_dir}/{bn}"
+        _record_analytics('upload', 'mega', file_size, bn)
+        return True, {'url': share_url, 'remote_path': f"{remote_dir}/{bn}"}
+    return False, 'Mega upload failed after session refresh'
 
 def _mega_bin(subcmd):
     direct = shutil.which(f'mega{subcmd}')
@@ -1763,43 +1847,57 @@ def _mega_tmp_cfg():
         except Exception: pass
         return None
 
-def _mega_upload_local(fp, remote_dir='/MediaEngine'):
+def _mega_upload_local(fp, remote_dir='/MediaEngine', progress_cb=None):
     bn = os.path.basename(fp)
+    mcmd_err = ''
     if _mega_has_cmd():
         ok_in, err_in = _mega_ensure_logged_in()
-        if not ok_in:
-            return False, err_in
-        try:
-            subprocess.run(['mega-mkdir', '-p', remote_dir], capture_output=True, text=True, timeout=25)
-            r = subprocess.run(['mega-put', fp, f"{remote_dir}/"], capture_output=True, text=True, timeout=3600)
-            if r.returncode != 0:
-                return False, ((r.stderr or r.stdout or 'Mega upload failed').strip())[:240]
-            share_url = ''
+        if ok_in:
             try:
-                rexp = subprocess.run(['mega-export', '-a', f"{remote_dir}/{bn}"], capture_output=True, text=True, timeout=30)
-                m = re.search(r'(https://mega\.nz/\S+)', (rexp.stdout or '') + '\n' + (rexp.stderr or ''))
-                if m:
-                    share_url = m.group(1)
-            except Exception:
-                pass
-            sz = os.path.getsize(fp) if os.path.exists(fp) else 0
-            _record_analytics('upload', 'mega', sz, bn)
-            return True, {'url': share_url or f"mega:{remote_dir}/{bn}", 'remote_path': f"{remote_dir}/{bn}"}
-        except Exception as e:
-            return False, str(e)[:240]
+                subprocess.run(['mega-mkdir', '-p', remote_dir], capture_output=True, text=True, timeout=25)
+                r = subprocess.run(['mega-put', fp, f"{remote_dir}/"], capture_output=True, text=True, timeout=3600)
+                if r.returncode == 0:
+                    share_url = ''
+                    try:
+                        rexp = subprocess.run(['mega-export', '-a', f"{remote_dir}/{bn}"], capture_output=True, text=True, timeout=30)
+                        m = re.search(r'(https://mega\.nz/\S+)', (rexp.stdout or '') + '\n' + (rexp.stderr or ''))
+                        if m:
+                            share_url = m.group(1)
+                    except Exception:
+                        pass
+                    if not share_url:
+                        try:
+                            rexp2 = subprocess.run(['mega-export', f"{remote_dir}/{bn}"], capture_output=True, text=True, timeout=20)
+                            m2 = re.search(r'(https://mega\.nz/\S+)', (rexp2.stdout or '') + '\n' + (rexp2.stderr or ''))
+                            if m2:
+                                share_url = m2.group(1)
+                        except Exception:
+                            pass
+                    if share_url:
+                        sz = os.path.getsize(fp) if os.path.exists(fp) else 0
+                        _record_analytics('upload', 'mega', sz, bn)
+                        return True, {'url': share_url, 'remote_path': f"{remote_dir}/{bn}"}
+                    mcmd_err = 'MEGAcmd uploaded file but export link failed'
+                else:
+                    mcmd_err = ((r.stderr or r.stdout or 'MEGAcmd upload failed').strip())[:180]
+            except Exception as e:
+                mcmd_err = str(e)[:180]
+        else:
+            mcmd_err = err_in
+        _log_event(f"MEGAcmd upload notice ({mcmd_err}) — trying Python Mega v2 API...")
     py_err_up = ''
     if _mega_crypto(optional=True)[0] is not None:
-        ok_py, res_py = _mega_py_upload(fp, remote_dir)
+        ok_py, res_py = _mega_py_upload(fp, remote_dir, progress_cb=progress_cb)
         if ok_py:
             return True, res_py
         py_err_up = str(res_py or '')
     mt_dir = '/Root' + remote_dir if not remote_dir.startswith('/Root') else remote_dir
     cmd_put = _mega_bin('put')
     if not cmd_put:
-        return False, (py_err_up or 'megacmd / megatools not installed in container')
+        return False, (py_err_up or mcmd_err or 'megacmd / megatools not installed in container')
     cfg = _mega_tmp_cfg()
     if not cfg:
-        return False, (py_err_up or 'Mega account credentials not connected')
+        return False, (py_err_up or mcmd_err or 'Mega account credentials not connected')
     try:
         cmd_mkdir = _mega_bin('mkdir')
         if cmd_mkdir:
@@ -1809,7 +1907,7 @@ def _mega_upload_local(fp, remote_dir='/MediaEngine'):
                 pass
         r = subprocess.run(cmd_put + ['--no-ask-password', '--no-progress', '--config', cfg, '--path', mt_dir, fp], capture_output=True, text=True, timeout=3600)
         if r.returncode != 0:
-            err = (r.stderr or r.stdout or 'Mega upload failed').strip()
+            err = (r.stderr or r.stdout or py_err_up or mcmd_err or 'Mega upload failed').strip()
             return False, err[:240]
         share_url = ''
         cmd_ls = _mega_bin('ls')
@@ -1827,10 +1925,75 @@ def _mega_upload_local(fp, remote_dir='/MediaEngine'):
         _record_analytics('upload', 'mega', sz, bn)
         return True, {'url': share_url or f"mega:{mt_dir}/{bn}", 'remote_path': f"{mt_dir}/{bn}"}
     except Exception as e:
-        return False, str(e)[:240]
+        return False, (py_err_up or mcmd_err or str(e))[:240]
     finally:
         try: os.remove(cfg)
         except Exception: pass
+
+def mega_upload_worker(fid):
+    with db_lock:
+        if fid not in db:
+            return
+        u = str(db[fid].get('url', '')).strip()
+        if not _load_mega_creds():
+            db[fid]['status'] = 'Error: Connect Mega.nz account first in Engine 7'
+            save_db()
+            return
+        db[fid]['_defer_complete'] = True
+        db[fid]['status'] = 'Downloading URL for Mega...'
+    save_db()
+    if re.search(r'mega\.(?:nz|co\.nz)/', u, re.I):
+        with db_lock:
+            if fid in db:
+                db[fid]['_defer_complete'] = False
+        mega_worker(fid)
+        return
+    try:
+        engine3_worker(fid)
+        with db_lock:
+            if fid not in db:
+                return
+            st_now = str(db[fid].get('status', ''))
+            fp = str(db[fid].get('path', ''))
+            if st_now in ('Paused', 'Stopped') or st_now.startswith(('Error', 'Blocked', 'Interrupted')):
+                return
+            if not fp or not os.path.isfile(fp):
+                db[fid]['status'] = 'Error: Source download failed'
+                save_db()
+                return
+            db[fid]['_defer_complete'] = False
+            db[fid]['status'] = 'Uploading to Mega.nz...'
+            nm = db[fid].get('name', os.path.basename(fp))
+        save_db()
+        last_ui = [0.0]
+        def _up_prog(sent, tot):
+            now_t = time.time()
+            if now_t - last_ui[0] >= 0.8 or sent >= tot:
+                last_ui[0] = now_t
+                pct = int(sent * 100 / max(1, tot))
+                with db_lock:
+                    if fid in db:
+                        db[fid]['status'] = f"Uploading to Mega ({pct}%)"
+        ok, res = _mega_upload_local(fp, progress_cb=_up_prog)
+        with db_lock:
+            if fid in db:
+                if ok:
+                    db[fid]['mega_url'] = res.get('url', '')
+                    db[fid]['down'] = os.path.getsize(fp) if os.path.exists(fp) else db[fid].get('down', 0)
+                    db[fid]['total'] = db[fid]['down']
+                    db[fid]['status'] = 'Completed'
+                    _log_event(f"Engine 7 Mega Upload OK [{fid}]: {nm} -> {db[fid]['mega_url']}")
+                else:
+                    db[fid]['status'] = f"Error: Mega ({str(res)[:80]})"
+                    _log_event(f"Engine 7 Mega Upload failed [{fid}]: {res}")
+        if ok:
+            _post_complete_mirror(fid)
+    except Exception as e:
+        with db_lock:
+            if fid in db:
+                db[fid]['status'] = f'Error: Mega ({str(e)[:60]})'
+    finally:
+        save_db()
 
 def mega_worker(fid):
     with db_lock:
@@ -1971,6 +2134,7 @@ def mega_worker(fid):
             if fid in db:
                 db[fid]['name'] = sn
                 db[fid]['path'] = dst
+                db[fid]['mega_url'] = u
                 db[fid]['down'] = sz
                 db[fid]['total'] = sz
                 db[fid]['status'] = 'Completed'
@@ -2691,7 +2855,7 @@ class DriveRangeFile(HttpRangeFile):
 
 LOGIN_HTML = r"""<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Restricted Area</title><style>body{background:#0a0c10;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0}.box{background:#14171f;padding:40px;border-radius:12px;border:1px solid #2d3748;text-align:center;box-shadow:0 10px 30px rgba(0,0,0,0.5);width:100%;max-width:350px}input{padding:15px;border-radius:8px;border:1px solid #333;background:#000;color:#fff;margin-bottom:20px;width:100%;box-sizing:border-box;font-size:16px;outline:none;text-align:center}input:focus{border-color:#00b3ff}button{padding:15px;background:#00b3ff;border:none;color:#fff;border-radius:8px;cursor:pointer;width:100%;font-size:16px;font-weight:bold;transition:0.2s}button:hover{background:#0099cc}h2{margin-top:0;margin-bottom:25px}#err{color:#ef4444;font-size:13px;margin-bottom:12px;display:none}</style></head><body><div class="box"><h2>🔒 Secure Engine Master</h2><div id="err"></div><form onsubmit="event.preventDefault(); login();"><input type="password" id="pw" placeholder="Enter Password" autofocus required><button type="submit">Unlock Dashboard</button></form></div><script>async function login(){let r=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('pw').value,scope:'dash'})});let d=await r.json();if(d.success)window.location.reload();else{let e=document.getElementById('err');e.innerText=d.error||'Invalid password';e.style.display='block';}}</script></body></html>"""
 
-HTML = r"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Unified 13-Engine Master</title><style>:root{--bg:#0a0c10;--card:#14171f;--text:#e2e8f0;--accent:#00b3ff;--success:#10b981;--danger:#ef4444;--warn:#f59e0b;--purple:#8b5cf6;--ram:#06b6d4;--multi:#f97316;--swarm:#ec4899;--drive:#10b981;--gofile:#ff7675}body{background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;padding:20px;max-width:1240px;margin:auto}h2{border-bottom:2px solid #333;padding-bottom:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}.status-dot{height:12px;width:12px;background:var(--danger);border-radius:50%;display:inline-block;box-shadow:0 0 8px var(--danger);transition:.3s}.engine-box{background:var(--card);padding:20px;border-radius:10px;border:1px solid #2d3748;margin-bottom:20px}.engine-title{font-weight:700;font-size:1.15em;margin-bottom:14px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}.engine-tasks{display:grid;gap:10px;margin-top:14px;border-top:1px dashed #2d3748;padding-top:12px}.engine-tasks:empty{display:none}.input-group{display:flex;gap:10px;margin-bottom:10px;flex-wrap:wrap}input,select,textarea{flex:1;padding:13px;border-radius:8px;border:1px solid #333;background:#000;color:#fff;font-size:15px;outline:none;min-width:140px}button{padding:11px 16px;border-radius:8px;border:none;background:var(--accent);color:#fff;font-weight:700;cursor:pointer;transition:.2s;white-space:nowrap}button:hover{opacity:.85}.monitors{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin-bottom:16px}.monitor-card{background:var(--card);padding:14px;border-radius:8px;text-align:center;border:1px solid #2d3748}.monitor-value{font-size:14px;font-weight:700;margin-top:6px;color:var(--accent);white-space:nowrap}.network-card{grid-column:1 / -1}.guard-bar{background:#111622;border:1px solid #2d3748;border-radius:10px;padding:12px 16px;margin-bottom:16px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}.guard-bar input{flex:none;width:72px;padding:6px 8px;font-size:13px;text-align:center}.fbtn{padding:6px 11px;font-size:12px;background:#1e293b;color:#cbd5e1;border:1px solid #334155}.fbtn.active{background:var(--accent);color:#000;border-color:var(--accent)}.file-card{background:#0b0f17;padding:14px;border-radius:8px;position:relative;border:1px solid #334155}.file-name{font-weight:700;font-size:1em;word-break:break-all;margin-bottom:6px}.file-status{color:var(--warn);font-size:.88em;margin-bottom:6px}progress{width:100%;height:9px;border-radius:5px;margin-bottom:8px;accent-color:var(--success)}.link-box{display:flex;gap:5px;margin-top:8px;align-items:center;background:#000;padding:6px;border-radius:6px;border:1px solid #333}.link-box input{margin:0;flex:1;padding:7px;border:1px solid #555;background:#111;color:#00ffcc;font-family:monospace;font-size:12px}.btn-group{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}.btn-red{background:transparent;border:1px solid var(--danger);color:var(--danger)}.btn-red:hover{background:var(--danger);color:#fff}.zip-item{display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-bottom:1px solid #333;flex-wrap:wrap;gap:8px}.pill{text-decoration:none;color:#fff;padding:6px 12px;border-radius:6px;font-weight:700;font-size:12px;display:inline-flex;align-items:center;gap:5px}</style></head><body><h2><span>🚀 Unified 13-Engine Master</span><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><a class="pill" href="/paste" target="_blank" style="background:linear-gradient(135deg,#06b6d4,#0284c7)">📋 Pastebin</a><a class="pill" href="/player" target="_blank" style="background:linear-gradient(135deg,#ef4444,#b91c1c)">🎬 Player</a><a class="pill" href="/pdf/" target="_blank" style="background:linear-gradient(135deg,#e11d48,#9f1239)">📄 PDF Tools</a><a class="pill" href="/it-tools/" target="_blank" style="background:linear-gradient(135deg,#6366f1,#4338ca)">🧰 IT-Tools</a><a class="pill" href="/telegram" target="_blank" style="background:linear-gradient(135deg,#0ea5e9,#0369a1)">🤖 Telegram</a><a class="pill" href="/feeds" target="_blank" style="background:linear-gradient(135deg,#f97316,#c2410c)">📡 Feeds</a><a class="pill" href="/docker" target="_blank" style="background:linear-gradient(135deg,#0284c7,#0369a1)">🐳 Docker</a><a class="pill" href="/analytics" target="_blank" style="background:linear-gradient(135deg,#f59e0b,#b45309)">📊 Analytics</a><a class="pill" href="/ai" target="_blank" style="background:linear-gradient(135deg,#8b5cf6,#6d28d9)">🤖 AI Hub</a><a class="pill" href="/security" target="_blank" style="background:linear-gradient(135deg,#10b981,#047857)">🛡️ Security</a><a class="pill" href="/pairdrop/" target="_blank" style="background:linear-gradient(135deg,#ec4899,#be185d)">📡 PairDrop</a><a class="pill" href="#" onclick="window.open(window.location.protocol+'//'+window.location.hostname+':51821','_blank');return false" style="background:linear-gradient(135deg,#475569,#0f172a)">🔐 WireGuard</a><a class="pill" href="/logs" target="_blank" style="background:linear-gradient(135deg,#475569,#1e293b)">📜 Logs</a><a class="pill" href="/files/" target="_blank" style="background:linear-gradient(135deg,#00b3ff,#0077b6)">📁 Files</a><a class="pill" href="/terminal" target="_blank" style="background:linear-gradient(135deg,#10b981,#059669)">💻 Terminal</a><a class="pill" href="/aria2" target="_blank" style="background:linear-gradient(135deg,#a855f7,#7c3aed)">📥 Aria2</a><a class="pill" href="/vpn-panel" target="_blank" style="background:linear-gradient(135deg,#f59e0b,#d97706)">🛡️ VPN</a><button onclick="lockDash()" class="pill" style="background:#334155;border:1px solid #475569;cursor:pointer">🔒 Lock</button><span style="font-size:13px;color:#888">Port 80 <span class="status-dot" id="dot" style="background:var(--success);box-shadow:0 0 8px var(--success)"></span></span></div></h2><div class="monitors"><div class="monitor-card"><div>CPU Load</div><div class="monitor-value" id="cpu">--</div></div><div class="monitor-card"><div>RAM (Used/Free/Total)</div><div class="monitor-value" id="ram" style="color:var(--ram)">--</div></div><div class="monitor-card"><div>Swap (Used/Free/Total)</div><div class="monitor-value" id="swap" style="color:var(--warn)">--</div></div><div class="monitor-card"><div>Disk (Used/Free/Total)</div><div class="monitor-value" id="disk" style="color:var(--success)">--</div></div><div class="monitor-card network-card"><div>Network Traffic (WAN)</div><div class="monitor-value" id="net" style="color:var(--success)">--</div></div></div><div class="guard-bar" id="guard_bar"><div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span id="guard_badge" style="font-weight:700;font-size:13px;color:var(--success)">🛡️ Space Guards: OK</span><label style="font-size:12px;color:#94a3b8">Min Disk (GB): <input type="number" step="0.5" min="0.5" id="g_disk" value="2"></label><label style="font-size:12px;color:#94a3b8">Min RAM (MB): <input type="number" step="10" min="32" id="g_ram" value="150"></label><label style="font-size:12px;color:#94a3b8">Retain (Days, 0=Keep): <input type="number" step="1" min="0" id="g_ret" value="0"></label><label style="font-size:12px;color:#94a3b8">Max Speed (MB/s): <input type="number" step="0.5" min="0" id="g_spd" value="0" title="0 = Unlimited Bandwidth"></label><label style="font-size:12px;color:#94a3b8;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="g_pause" checked style="width:auto"> Auto-Pause</label><button onclick="saveGuards()" style="padding:7px 12px;font-size:12px;background:#334155">Save Guards</button></div><div style="display:flex;gap:8px;flex-wrap:wrap"><button onclick="quickClean(false)" style="padding:8px 13px;font-size:12px;background:#10b981;color:#000">🧹 Quick Clean (Cache &amp; Temp)</button><button onclick="if(confirm('Delete finished task files from /downloads as well?')) quickClean(true)" class="btn-red" style="padding:8px 13px;font-size:12px">🗑 Purge Finished Files</button></div></div><div class="guard-bar" id="task_toolbar" style="padding:10px 16px"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong style="font-size:13px;color:#cbd5e1">📋 Engine Tasks Filter:</strong><button class="fbtn active" id="f_all" onclick="setFilter('all')">All (<span id="cnt_all">0</span>)</button><button class="fbtn" id="f_active" onclick="setFilter('active')">⏳ Active (<span id="cnt_active">0</span>)</button><button class="fbtn" id="f_done" onclick="setFilter('done')">✅ Completed (<span id="cnt_done">0</span>)</button><button class="fbtn" id="f_err" onclick="setFilter('err')">❌ Errors (<span id="cnt_err">0</span>)</button></div><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><span style="font-size:12px;color:#64748b">Live tasks display inside their matching engine box below</span><button onclick="clearCompleted()" style="background:#334155;color:#fff;padding:7px 12px;font-size:12px">🧹 Clear Finished</button></div></div><div class="engine-box"><div class="engine-title"><span style="color:var(--purple)">💿 Engine 1: Remote Upload to VPS Disk (Single Connection)</span></div><div class="input-group"><input type="text" id="url_disk" placeholder="Paste link to remote upload sequentially (single connection) to VPS disk..."><button onclick="addFile('disk')" style="background:var(--purple)">Remote Upload (Single)</button></div><div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#94a3b8"><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="disk_autodrv" style="width:auto;min-width:0"> Auto-Mirror to Drive</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="disk_delafter" style="width:auto;min-width:0"> Free Local After Drive Mirror</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="disk_autotg" style="width:auto;min-width:0"> Auto-Send to Telegram</label></div><div class="engine-tasks" id="tasks_e1"></div></div><div class="engine-box"><div class="engine-title"><span style="color:var(--ram)">⚡ Engine 2: Convert Link to Proxy Link (Single Connection)</span></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_ram" placeholder="Paste link to convert into a single-connection VPS proxy stream..."><button onclick="addFile('ram')" style="background:var(--ram);color:#000">Convert to Proxy Link</button></div><div class="engine-tasks" id="tasks_e2"></div></div><div class="engine-box"><div class="engine-title"><span style="color:var(--multi)">🚀 Engine 3: Remote Upload to VPS Disk (Multi Connection)</span></div><div class="input-group"><input type="text" id="url_multi" placeholder="Paste link to remote upload via multi-connection swarm to VPS disk..."><button onclick="addFile('multi')" style="background:var(--multi);color:#000">Remote Upload (Multi)</button></div><div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#94a3b8"><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="multi_autodrv" style="width:auto;min-width:0"> Auto-Mirror to Drive</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="multi_delafter" style="width:auto;min-width:0"> Free Local After Drive Mirror</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="multi_autotg" style="width:auto;min-width:0"> Auto-Send to Telegram</label></div><div class="engine-tasks" id="tasks_e3"></div></div><div class="engine-box"><div class="engine-title"><span style="color:var(--swarm)">🌪️ Engine 4: Convert Link to Proxy Link (Multi Connection)</span></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_swarm" placeholder="Paste link to convert into a multi-connection RAM proxy link..."><button onclick="addFile('swarm')" style="background:var(--swarm);color:#fff">Convert to Multi Proxy</button></div><div class="engine-tasks" id="tasks_e4"></div></div><div class="engine-box" style="border-color:#0ea5e9"><div class="engine-title"><span style="color:#38bdf8">📚 Batch URL Queue (Multi-Link Concurrency Manager)</span></div><textarea id="batch_urls" rows="3" placeholder="Paste multiple URLs (one per line) to queue automatically..." style="width:100%;box-sizing:border-box;font-family:monospace;font-size:13px;margin-bottom:10px"></textarea><div class="input-group"><select id="batch_type"><option value="multi">Engine 3: Remote Upload (Multi)</option><option value="disk">Engine 1: Remote Upload (Single)</option><option value="live">Engine 10: Live Stream -> MKV</option><option value="ram">Engine 2: Proxy Link (Single)</option><option value="swarm">Engine 4: Proxy Link (Multi)</option><option value="drive">Engine 6: Upload to Drive</option><option value="drive_swarm">Engine 6: Swarm Upload to Drive</option><option value="mega">Engine 6: Mega.nz Download</option></select><select id="batch_conc" style="max-width:190px"><option value="1">1 Concurrent</option><option value="2" selected>2 Concurrent</option><option value="3">3 Concurrent</option><option value="4">4 Concurrent</option><option value="5">5 Concurrent</option></select><button onclick="submitBatch()" style="background:#0ea5e9;color:#000">📥 Queue Batch</button></div><div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#94a3b8"><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="batch_autodrv" style="width:auto;min-width:0"> Auto-Mirror to Drive</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="batch_delafter" style="width:auto;min-width:0"> Free Local After Mirror</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="batch_autotg" style="width:auto;min-width:0"> Auto-Send to Telegram</label></div><div id="batch_msg" style="font-size:12px;color:#10b981;margin-top:8px"></div><div id="batch_summary" style="font-size:12px;color:#94a3b8;margin-top:4px"></div></div><div class="engine-box" style="border-color:#ef4444"><div class="engine-title"><span style="color:#f87171">📺 Engine 10: Live &amp; VOD Stream Downloader (On-the-Fly Growing .MKV)</span></div><div class="input-group"><input type="text" id="url_live" placeholder="Paste .m3u8 (HLS), .mpd (DASH), .m3u, RTMP, RTSP, or video page URL..."><select id="live_qual" style="max-width:150px"><option value="best">Best Quality</option><option value="1080">Max 1080p</option><option value="720">Max 720p</option><option value="480">Max 480p</option><option value="audio">Audio Only</option></select><button onclick="addLiveStream()" style="background:#ef4444;color:#fff">🎬 Stream &amp; Remux to MKV</button></div><div class="input-group" style="margin-bottom:8px"><input type="text" id="live_headers" placeholder="Optional Headers (e.g. Referer: https://... | Cookie: ... | User-Agent: ...)" style="font-size:13px;padding:10px"></div><div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#94a3b8;margin-bottom:6px"><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="live_subs" style="width:auto;min-width:0"> Embed Subtitles</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="live_autodrv" style="width:auto;min-width:0"> Auto-Mirror to Drive</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="live_delafter" style="width:auto;min-width:0"> Free Local After Mirror</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="live_autotg" style="width:auto;min-width:0"> Auto-Send to Telegram</label></div><div style="font-size:12px;color:#94a3b8">Supports HLS/DASH/M3U/RTMP/HTTPS with ffmpeg + streamlink + yt-dlp fallback, Pause/Resume &amp; immediate growing <code>.mkv</code> playback/download. DRM/Widevine streams cannot be decrypted and will report an error.</div><div class="engine-tasks" id="tasks_e10"></div></div><div class="engine-box" style="border-color:#10b981"><div class="engine-title"><span style="color:#10b981">📡 Engine 5: Direct Transfer (P2P RAM &amp; Disk Relay)</span></div><div class="input-group" style="margin-bottom:10px"><div style="flex:1;background:#000;border:1px solid #333;border-radius:8px;padding:5px"><div style="color:#aaa;font-size:11px;padding-left:10px">Box 1: Direct P2P</div><input type="file" id="file_p2p" multiple style="border:none;width:100%;color:#fff;font-size:14px;padding:5px 10px"></div><button onclick="initUpload('p2p')" style="background:#10b981;color:#000">Generate P2P Link</button></div><div class="input-group" style="margin-bottom:10px"><div style="flex:1;background:#000;border:1px solid #333;border-radius:8px;padding:5px"><div style="color:#aaa;font-size:11px;padding-left:10px">Box 2: Disk Buffered</div><input type="file" id="file_disk_relay" multiple style="border:none;width:100%;color:#fff;font-size:14px;padding:5px 10px"></div><button onclick="initUpload('disk_relay')" style="background:#059669;color:#fff">Generate Disk Link</button></div><div class="input-group" style="margin-bottom:12px"><div style="flex:1;background:#000;border:1px solid #333;border-radius:8px;padding:5px"><div style="color:#aaa;font-size:11px;padding-left:10px">Box 3: Direct Folder Upload</div><input type="file" id="file_folder" webkitdirectory directory multiple style="border:none;width:100%;color:#fff;font-size:14px;padding:5px 10px"></div><button onclick="initUpload('folder')" style="background:#047857;color:#fff">Upload Folder</button></div><div style="border-top:1px solid #2d3748;padding-top:12px"><div style="font-size:12px;color:#10b981;font-weight:700;margin-bottom:8px">Box 4: Guest Upload Dropzone Link (Shareable External Drop Portal):</div><div class="input-group" style="margin-bottom:8px"><input type="text" id="drop_lbl" placeholder="Folder Label (e.g. client_docs)" style="padding:10px;font-size:13px"><select id="drop_exp" style="max-width:140px;padding:10px;font-size:13px"><option value="24h">24 Hours</option><option value="1h">1 Hour</option><option value="7d">7 Days</option><option value="never">Never</option></select><input type="number" id="drop_max" value="10" min="1" max="500" placeholder="Max files" style="max-width:110px;padding:10px;font-size:13px"><input type="password" id="drop_pw" placeholder="Optional Password" style="max-width:160px;padding:10px;font-size:13px"><button onclick="createDrop()" style="background:#10b981;color:#000;padding:10px 14px;font-size:13px">🎁 Create Drop Link</button></div><div id="drop_list"></div></div><div class="engine-tasks" id="tasks_e5"></div></div><div class="engine-box" style="border-color:var(--drive)"><div class="engine-title"><span style="color:var(--drive)">☁️ Engine 6: Google One &amp; Mega.nz Cloud Backend</span> <span class="status-dot" id="drive_dot" style="margin-left:10px"></span><span class="status-dot" id="mega_dot" style="margin-left:6px" title="Mega Vault Status"></span></div><div id="drive_auth_panel" style="display:flex;flex-direction:column;gap:10px;margin-bottom:15px"><div class="input-group" style="margin-bottom:0"><input type="text" id="drive_cid" placeholder="🔑 Client ID..."></div><div class="input-group" style="margin-bottom:0"><input type="password" id="drive_csec" placeholder="🔑 Client Secret..."></div><div class="input-group" style="margin-bottom:0"><input type="password" id="drive_rt" placeholder="🔑 Refresh Token..."></div><button onclick="connectDrive()" style="background:#4b5563;color:#fff;width:100%">Save to Server Vault &amp; Connect</button></div><div id="drive_connected_panel" style="display:none;margin-bottom:15px;align-items:center;gap:10px;background:#0d1117;padding:15px;border-radius:8px;border:1px solid var(--success)"><span id="drive_email" style="color:var(--success);font-weight:700;flex:1">✅ Server Vault Active. Connected to Drive.</span><button onclick="disconnectDrive()" class="btn-red">Delete Server Vault Keys</button></div><div class="input-group" style="margin-bottom:10px"><input type="text" id="drive_folder_id" placeholder="Optional: Destination Google Drive Folder Link or ID (leave blank for Root)..."></div><div class="input-group" style="margin-bottom:10px"><input type="text" id="url_drive" placeholder="Box 1: Single-Thread Upload to Drive..."><button onclick="addFile('drive')" style="background:var(--drive);color:#000">Upload (RAM)</button></div><div class="input-group" style="margin-bottom:10px"><input type="text" id="url_drive_swarm" placeholder="Box 2: Multi-Thread Swarm Upload to Drive..."><button onclick="addFile('drive_swarm')" style="background:var(--drive);color:#000">Swarm Upload</button></div><div class="input-group" style="margin-bottom:10px"><input type="text" id="url_drive_zip" placeholder="Box 3: Link to Drive Folder, ZIP, RAR..."><button onclick="listDriveArchive()" style="background:var(--drive);color:#000">Stream Contents</button></div><div class="input-group" style="margin-bottom:12px"><input type="text" id="url_drive_direct" placeholder="Box 4: Paste Drive Link to Generate Direct Link..."><button onclick="addFile('drive_direct')" style="background:var(--drive);color:#000">Generate Link</button></div><div style="border-top:1px dashed #2d3748;padding-top:12px;margin-top:6px"><div style="font-size:13px;font-weight:700;color:#ef4444;margin-bottom:8px">🟥 Mega.nz Downloader &amp; Cloud Vault (<span id="mega_info">Public links active</span>):</div><div id="mega_auth_panel" class="input-group" style="margin-bottom:8px"><input type="text" id="mega_email" placeholder="Mega Email..."><input type="password" id="mega_pw" placeholder="Mega Password..."><input type="text" id="mega_2fa" placeholder="2FA Code (if enabled)" style="max-width:170px"><button onclick="connectMega()" style="background:#ef4444;color:#fff">Connect Mega</button></div><div id="mega_connected_panel" style="display:none;margin-bottom:8px;align-items:center;gap:10px;background:#0d1117;padding:10px 14px;border-radius:8px;border:1px solid #ef4444"><span id="mega_acc_lbl" style="color:#10b981;font-weight:700;flex:1"></span><button onclick="disconnectMega()" class="btn-red" style="padding:6px 10px;font-size:12px">Disconnect Mega</button></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_mega" placeholder="Box 5: Paste https://mega.nz/file/... or folder link..."><button onclick="addFile('mega')" style="background:#dc2626;color:#fff">⬇ Download Mega</button></div></div><div id="zip_contents" style="margin-top:10px;display:none;background:#0d1117;padding:15px;border-radius:8px;border:1px solid var(--success)"></div><div class="engine-tasks" id="tasks_e6"></div></div><div class="engine-box" style="border-color:var(--gofile)"><div class="engine-title" style="justify-content:space-between"><span style="color:var(--gofile)">📂 Engine 7: Gofile.io VLC Streaming &amp; Downloader <span class="status-dot" id="gofile_dot" style="margin-left:8px"></span></span><button id="gf_proxy_btn" onclick="toggleGofileProxy()" style="padding:6px 11px;font-size:12px;background:#334155">Public Proxy Fallback: OFF</button></div><div id="gofile_auth_panel" style="display:flex;flex-direction:column;gap:10px;margin-bottom:15px"><div class="input-group" style="margin-bottom:0"><input type="password" id="gofile_token" placeholder="🔑 Gofile Account Token..."></div><button onclick="connectGofile()" style="background:#4b5563;color:#fff;width:100%">Save to Server Vault &amp; Connect</button></div><div id="gofile_connected_panel" style="display:none;margin-bottom:15px;align-items:center;gap:10px;background:#0d1117;padding:15px;border-radius:8px;border:1px solid var(--gofile)"><span id="gofile_info" style="color:var(--gofile);font-weight:700;flex:1">✅ Server Vault Active. Connected to Gofile.</span><button onclick="disconnectGofile()" class="btn-red">Delete Token</button></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_gofile" placeholder="Paste Gofile Link (e.g. https://gofile.io/d/xxxxxx or direct link)..."><button onclick="listGofileArchive()" style="background:var(--gofile);color:#000">Stream Contents</button></div><div id="gofile_contents" style="margin-top:10px;display:none;background:#0d1117;padding:15px;border-radius:8px;border:1px solid var(--gofile)"></div><div class="engine-tasks" id="tasks_e7"></div></div><div class="engine-box" style="border-color:#f59e0b"><div class="engine-title"><span style="color:#f59e0b">📦 Engine 8: Archive Extractor</span></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_engine8" placeholder="Paste direct link to ZIP, RAR, 7Z, TAR archive file..."><button onclick="listEngine8Archive()" style="background:#f59e0b;color:#000">Inspect &amp; Extract Archive</button></div><div id="engine8_contents" style="margin-top:10px;display:none;background:#0d1117;padding:15px;border-radius:8px;border:1px solid #f59e0b"></div></div><div class="engine-box" style="border-color:#06b6d4"><div class="engine-title" style="justify-content:space-between"><span style="color:#06b6d4">📋 Engine 9: Private Pastebin &amp; Code Snippet Hub</span><a href="/paste" target="_blank" style="text-decoration:none;background:#06b6d4;color:#000;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:700">Open Full Studio &amp; API Docs ↗</a></div><div class="input-group"><input type="text" id="paste_title" placeholder="Title / Filename (e.g. setup.sh, error.log)..." style="min-width:200px"><select id="paste_lang" style="max-width:150px"><option value="auto">Auto Lang</option><option value="bash">Bash</option><option value="python">Python</option><option value="json">JSON</option><option value="yaml">YAML</option><option value="nginx">Nginx</option><option value="javascript">JS</option><option value="html">HTML</option><option value="sql">SQL</option><option value="markdown">Markdown</option><option value="text">Plain Text</option></select><select id="paste_exp" style="max-width:170px"><option value="7d">Expires: 7 Days</option><option value="1h">Expires: 1 Hour</option><option value="24h">Expires: 24 Hours</option><option value="30d">Expires: 30 Days</option><option value="never">Never Expires</option><option value="burn">🔥 Burn After Reading</option></select><input type="password" id="paste_pw" placeholder="Optional Password..." style="max-width:190px"></div><textarea id="paste_body" rows="4" placeholder="Paste code, logs, configs, or notes here..." style="width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #333;background:#000;color:#00ffcc;font-family:monospace;font-size:13px;resize:vertical;outline:none;margin-bottom:10px"></textarea><div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center"><button onclick="createDashPaste()" style="background:#06b6d4;color:#000">🚀 Create Paste Link</button><input type="file" id="paste_file_in" onchange="loadPasteFile(this)" style="max-width:240px;padding:8px;font-size:12px"><span id="paste_res" style="flex:1"></span></div><div id="dash_pastes" style="margin-top:12px"></div></div><div class="engine-box" style="border-color:#e11d48"><div class="engine-title" style="justify-content:space-between"><span style="color:#fb7185">📄 Engine 11: All-in-One Office PDF Toolkit (Stirling-PDF)</span><a href="/pdf/" target="_blank" style="text-decoration:none;background:#e11d48;color:#fff;padding:8px 14px;border-radius:6px;font-size:13px;font-weight:700">Open Stirling-PDF Studio ↗</a></div><div style="font-size:13px;color:#94a3b8">Private offline-capable PDF suite: Merge, Split, Compress, OCR, Watermark, Sign, Password-Protect, and convert PDF ↔ Word/Images directly inside your VPS without external uploads.</div></div><div class="engine-box" style="border-color:#6366f1"><div class="engine-title" style="justify-content:space-between"><span style="color:#818cf8">🧰 Engine 12: IT-Tools, URL Shortener &amp; Image Compressor</span><div style="display:flex;gap:8px;flex-wrap:wrap"><a href="/it-tools/qrcode-generator" target="_blank" style="text-decoration:none;background:#4f46e5;color:#fff;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:700">📱 QR Generator ↗</a><a href="/it-tools/" target="_blank" style="text-decoration:none;background:#6366f1;color:#fff;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:700">Launch 80+ IT-Tools ↗</a></div></div><div class="input-group"><input type="text" id="sl_url" placeholder="Long URL to shorten (https://...)"><input type="text" id="sl_code" placeholder="Custom slug (optional e.g. invoice)" style="max-width:230px"><button onclick="createShortlink()" style="background:#6366f1;color:#fff">🔗 Shorten Link</button></div><div id="sl_list" style="margin-bottom:14px"></div><div style="border-top:1px solid #2d3748;padding-top:12px"><div style="font-size:12px;color:#94a3b8;font-weight:700;margin-bottom:8px">🖼️ Image Compressor &amp; Bulk Watermark / EXIF-Strip Studio (WEBP / JPEG / PNG):</div><div class="input-group" style="margin-bottom:6px"><input type="file" id="img_in" accept="image/*" multiple style="padding:9px;font-size:13px"><select id="img_fmt" style="max-width:115px"><option value="WEBP">WEBP</option><option value="JPEG">JPEG</option><option value="PNG">PNG</option></select><input type="number" id="img_q" value="80" min="10" max="95" placeholder="Quality" style="max-width:95px"><input type="number" id="img_w" value="0" min="0" placeholder="Max Width" style="max-width:115px"><input type="text" id="img_wm" placeholder="Watermark text (optional)" style="max-width:180px"><button onclick="compressImg()" style="background:#8b5cf6;color:#fff">⚡ Single / Bulk ZIP</button></div><div style="font-size:11px;color:#64748b">Select 1 image for instant file download, or multiple images to strip EXIF, watermark &amp; download a compressed .ZIP pack.</div><div id="img_res" style="font-size:12px;color:#10b981;margin-top:6px"></div></div></div><div class="engine-box" style="border-color:#ef4444"><div class="engine-title" style="justify-content:space-between"><span style="color:#f87171">🎬 Engine 13: JS Player, M3U Playlist &amp; ffmpeg Media Studio</span><div style="display:flex;gap:8px;flex-wrap:wrap"><a href="/player" target="_blank" style="text-decoration:none;background:#ef4444;color:#fff;padding:7px 14px;border-radius:6px;font-size:12px;font-weight:700">▶ Open JS Player ↗</a><a href="/playlist.m3u" target="_blank" style="text-decoration:none;background:#334155;color:#fff;padding:7px 12px;border-radius:6px;font-size:12px;font-weight:700">⬇ Export .m3u</a><button onclick="copyM3uLink()" style="padding:7px 12px;font-size:12px;background:#0ea5e9;color:#000">📋 Copy M3U Network URL</button></div></div><div style="font-size:13px;color:#94a3b8;margin-bottom:12px">Streams <code>/downloads</code>, Engine 10 growing <code>.mkv</code> streams, active proxy tasks, and mounted Drive/Gofile folders cleanly in JS Player / VLC — plus quick background ffmpeg Remux / Compress / MP3 / Trim tools.</div><div class="input-group" style="margin-bottom:8px"><select id="fx_pick"><option value="">-- Select media file in /downloads (or click Refresh) --</option></select><button onclick="loadFxPicker()" style="background:#334155;padding:9px 12px;font-size:12px">↻ Refresh Files</button><select id="fx_op" style="max-width:210px" onchange="document.getElementById('fx_trim_box').style.display=(this.value==='trim'?'flex':'none')"><option value="remux_mp4">Fast Remux → .mp4</option><option value="compress_tg">Compress 720p for Telegram</option><option value="extract_audio">Extract Audio (.mp3)</option><option value="trim">Trim / Cut Clip</option></select><button onclick="runMediaFx()" style="background:#ef4444;color:#fff">⚡ Run Media Studio</button></div><div id="fx_trim_box" class="input-group" style="display:none;margin-bottom:8px"><input type="text" id="fx_start" value="00:00:00" placeholder="Start HH:MM:SS" style="font-size:13px;padding:9px"><input type="text" id="fx_dur" value="00:01:00" placeholder="Duration HH:MM:SS" style="font-size:13px;padding:9px"></div><div class="engine-tasks" id="tasks_e13"></div></div><div class="engine-box" style="border-color:#a855f7"><div class="engine-title" style="justify-content:space-between"><span style="color:#c084fc">📥 Engine 14: Aria2 Unified Bridge 16 Thread Downloader</span><a href="/aria2" target="_blank" style="text-decoration:none;background:#a855f7;color:#fff;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:700">Open AriaNg Full UI ↗</a></div><div class="input-group" style="margin-bottom:0"><input type="text" id="aria2_url" placeholder="Paste HTTP/HTTPS/FTP URL or magnet:?xt=urn:..."><button onclick="addAria2()" style="background:#a855f7;color:#fff">📥 Send to Aria2</button></div><div class="engine-tasks" id="tasks_aria2"></div></div><div class="engine-box" style="border-color:#0284c7"><div class="engine-title" style="justify-content:space-between"><span style="color:#38bdf8">🧩 VPS Utility &amp; Ops Suite (Docker, PairDrop, Analytics, AI Hub, WireGuard)</span></div><div style="display:flex;gap:10px;flex-wrap:wrap"><a class="pill" href="/docker" target="_blank" style="background:#0284c7;padding:9px 14px;font-size:13px">🐳 Engine 27: Docker &amp; Old-Build Pruner ↗</a><a class="pill" href="/pairdrop/" target="_blank" style="background:#db2777;padding:9px 14px;font-size:13px">📡 PairDrop Local/LAN Share ↗</a><a class="pill" href="/ai" target="_blank" style="background:#7c3aed;padding:9px 14px;font-size:13px">🤖 Engine 30: AI Document &amp; Subtitle Hub ↗</a><a class="pill" href="/analytics" target="_blank" style="background:#d97706;padding:9px 14px;font-size:13px">📊 Weekly Storage &amp; Traffic Analytics ↗</a><a class="pill" href="/security" target="_blank" style="background:#059669;padding:9px 14px;font-size:13px">🛡️ Security, Sessions &amp; Audit ↗</a><a class="pill" href="#" onclick="window.open(window.location.protocol+'//'+window.location.hostname+':51821','_blank');return false" style="background:#334155;padding:9px 14px;font-size:13px">🔐 WireGuard VPN (wg-easy :51821) ↗</a></div></div><div class="engine-box" id="other_box" style="display:none;border-color:#64748b"><div class="engine-title"><span style="color:#94a3b8">⚙️ Other Tasks</span></div><div class="engine-tasks" id="tasks_other"></div></div><div id="qr_modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.8);z-index:9999;justify-content:center;align-items:center" onclick="if(event.target===this)this.style.display='none'"><div style="background:#14171f;border:1px solid #334155;border-radius:12px;padding:24px;text-align:center;max-width:340px;width:90%"><div id="qr_title" style="font-weight:700;margin-bottom:12px;color:#00ffcc;word-break:break-all;font-size:13px"></div><img id="qr_img" style="background:#fff;padding:10px;border-radius:8px;width:220px;height:220px"><div style="margin-top:14px;display:flex;gap:8px;justify-content:center"><a id="qr_dl" download="qrcode.png" style="background:#10b981;color:#000;padding:8px 14px;border-radius:6px;text-decoration:none;font-weight:700;font-size:12px">⬇ Save PNG</a><button onclick="document.getElementById('qr_modal').style.display='none'" style="background:#334155;padding:8px 14px;font-size:12px">Close</button></div></div></div><script>
+HTML = r"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Unified 13-Engine Master</title><style>:root{--bg:#0a0c10;--card:#14171f;--text:#e2e8f0;--accent:#00b3ff;--success:#10b981;--danger:#ef4444;--warn:#f59e0b;--purple:#8b5cf6;--ram:#06b6d4;--multi:#f97316;--swarm:#ec4899;--drive:#10b981;--gofile:#ff7675}body{background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;padding:20px;max-width:1240px;margin:auto}h2{border-bottom:2px solid #333;padding-bottom:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}.status-dot{height:12px;width:12px;background:var(--danger);border-radius:50%;display:inline-block;box-shadow:0 0 8px var(--danger);transition:.3s}.engine-box{background:var(--card);padding:20px;border-radius:10px;border:1px solid #2d3748;margin-bottom:20px}.engine-title{font-weight:700;font-size:1.15em;margin-bottom:14px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}.engine-tasks{display:grid;gap:10px;margin-top:14px;border-top:1px dashed #2d3748;padding-top:12px}.engine-tasks:empty{display:none}.input-group{display:flex;gap:10px;margin-bottom:10px;flex-wrap:wrap}input,select,textarea{flex:1;padding:13px;border-radius:8px;border:1px solid #333;background:#000;color:#fff;font-size:15px;outline:none;min-width:140px}button{padding:11px 16px;border-radius:8px;border:none;background:var(--accent);color:#fff;font-weight:700;cursor:pointer;transition:.2s;white-space:nowrap}button:hover{opacity:.85}.monitors{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin-bottom:16px}.monitor-card{background:var(--card);padding:14px;border-radius:8px;text-align:center;border:1px solid #2d3748}.monitor-value{font-size:14px;font-weight:700;margin-top:6px;color:var(--accent);white-space:nowrap}.network-card{grid-column:1 / -1}.guard-bar{background:#111622;border:1px solid #2d3748;border-radius:10px;padding:12px 16px;margin-bottom:16px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}.guard-bar input{flex:none;width:72px;padding:6px 8px;font-size:13px;text-align:center}.fbtn{padding:6px 11px;font-size:12px;background:#1e293b;color:#cbd5e1;border:1px solid #334155}.fbtn.active{background:var(--accent);color:#000;border-color:var(--accent)}.file-card{background:#0b0f17;padding:14px;border-radius:8px;position:relative;border:1px solid #334155}.file-name{font-weight:700;font-size:1em;word-break:break-all;margin-bottom:6px}.file-status{color:var(--warn);font-size:.88em;margin-bottom:6px}progress{width:100%;height:9px;border-radius:5px;margin-bottom:8px;accent-color:var(--success)}.link-box{display:flex;gap:5px;margin-top:8px;align-items:center;background:#000;padding:6px;border-radius:6px;border:1px solid #333}.link-box input{margin:0;flex:1;padding:7px;border:1px solid #555;background:#111;color:#00ffcc;font-family:monospace;font-size:12px}.btn-group{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}.btn-red{background:transparent;border:1px solid var(--danger);color:var(--danger)}.btn-red:hover{background:var(--danger);color:#fff}.zip-item{display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-bottom:1px solid #333;flex-wrap:wrap;gap:8px}.pill{text-decoration:none;color:#fff;padding:6px 12px;border-radius:6px;font-weight:700;font-size:12px;display:inline-flex;align-items:center;gap:5px}</style></head><body><h2><span>🚀 Unified 13-Engine Master</span><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><a class="pill" href="/paste" target="_blank" style="background:linear-gradient(135deg,#06b6d4,#0284c7)">📋 Pastebin</a><a class="pill" href="/player" target="_blank" style="background:linear-gradient(135deg,#ef4444,#b91c1c)">🎬 Player</a><a class="pill" href="/pdf/" target="_blank" style="background:linear-gradient(135deg,#e11d48,#9f1239)">📄 PDF Tools</a><a class="pill" href="/it-tools/" target="_blank" style="background:linear-gradient(135deg,#6366f1,#4338ca)">🧰 IT-Tools</a><a class="pill" href="/telegram" target="_blank" style="background:linear-gradient(135deg,#0ea5e9,#0369a1)">🤖 Telegram</a><a class="pill" href="/feeds" target="_blank" style="background:linear-gradient(135deg,#f97316,#c2410c)">📡 Feeds</a><a class="pill" href="/docker" target="_blank" style="background:linear-gradient(135deg,#0284c7,#0369a1)">🐳 Docker</a><a class="pill" href="/analytics" target="_blank" style="background:linear-gradient(135deg,#f59e0b,#b45309)">📊 Analytics</a><a class="pill" href="/ai" target="_blank" style="background:linear-gradient(135deg,#8b5cf6,#6d28d9)">🤖 AI Hub</a><a class="pill" href="/security" target="_blank" style="background:linear-gradient(135deg,#10b981,#047857)">🛡️ Security</a><a class="pill" href="/pairdrop/" target="_blank" style="background:linear-gradient(135deg,#ec4899,#be185d)">📡 PairDrop</a><a class="pill" href="#" onclick="window.open(window.location.protocol+'//'+window.location.hostname+':51821','_blank');return false" style="background:linear-gradient(135deg,#475569,#0f172a)">🔐 WireGuard</a><a class="pill" href="/logs" target="_blank" style="background:linear-gradient(135deg,#475569,#1e293b)">📜 Logs</a><a class="pill" href="/files/" target="_blank" style="background:linear-gradient(135deg,#00b3ff,#0077b6)">📁 Files</a><a class="pill" href="/terminal" target="_blank" style="background:linear-gradient(135deg,#10b981,#059669)">💻 Terminal</a><a class="pill" href="/aria2" target="_blank" style="background:linear-gradient(135deg,#a855f7,#7c3aed)">📥 Aria2</a><a class="pill" href="/vpn-panel" target="_blank" style="background:linear-gradient(135deg,#f59e0b,#d97706)">🛡️ VPN</a><button onclick="lockDash()" class="pill" style="background:#334155;border:1px solid #475569;cursor:pointer">🔒 Lock</button><span style="font-size:13px;color:#888">Port 80 <span class="status-dot" id="dot" style="background:var(--success);box-shadow:0 0 8px var(--success)"></span></span></div></h2><div class="monitors"><div class="monitor-card"><div>CPU Load</div><div class="monitor-value" id="cpu">--</div></div><div class="monitor-card"><div>RAM (Used/Free/Total)</div><div class="monitor-value" id="ram" style="color:var(--ram)">--</div></div><div class="monitor-card"><div>Swap (Used/Free/Total)</div><div class="monitor-value" id="swap" style="color:var(--warn)">--</div></div><div class="monitor-card"><div>Disk (Used/Free/Total)</div><div class="monitor-value" id="disk" style="color:var(--success)">--</div></div><div class="monitor-card network-card"><div>Network Traffic (WAN)</div><div class="monitor-value" id="net" style="color:var(--success)">--</div></div></div><div class="guard-bar" id="guard_bar"><div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span id="guard_badge" style="font-weight:700;font-size:13px;color:var(--success)">🛡️ Space Guards: OK</span><label style="font-size:12px;color:#94a3b8">Min Disk (GB): <input type="number" step="0.5" min="0.5" id="g_disk" value="2"></label><label style="font-size:12px;color:#94a3b8">Min RAM (MB): <input type="number" step="10" min="32" id="g_ram" value="150"></label><label style="font-size:12px;color:#94a3b8">Retain (Days, 0=Keep): <input type="number" step="1" min="0" id="g_ret" value="0"></label><label style="font-size:12px;color:#94a3b8">Max Speed (MB/s): <input type="number" step="0.5" min="0" id="g_spd" value="0" title="0 = Unlimited Bandwidth"></label><label style="font-size:12px;color:#94a3b8;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="g_pause" checked style="width:auto"> Auto-Pause</label><button onclick="saveGuards()" style="padding:7px 12px;font-size:12px;background:#334155">Save Guards</button></div><div style="display:flex;gap:8px;flex-wrap:wrap"><button onclick="quickClean(false)" style="padding:8px 13px;font-size:12px;background:#10b981;color:#000">🧹 Quick Clean (Cache &amp; Temp)</button><button onclick="if(confirm('Delete finished task files from /downloads as well?')) quickClean(true)" class="btn-red" style="padding:8px 13px;font-size:12px">🗑 Purge Finished Files</button></div></div><div class="guard-bar" id="task_toolbar" style="padding:10px 16px"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong style="font-size:13px;color:#cbd5e1">📋 Engine Tasks Filter:</strong><button class="fbtn active" id="f_all" onclick="setFilter('all')">All (<span id="cnt_all">0</span>)</button><button class="fbtn" id="f_active" onclick="setFilter('active')">⏳ Active (<span id="cnt_active">0</span>)</button><button class="fbtn" id="f_done" onclick="setFilter('done')">✅ Completed (<span id="cnt_done">0</span>)</button><button class="fbtn" id="f_err" onclick="setFilter('err')">❌ Errors (<span id="cnt_err">0</span>)</button></div><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><span style="font-size:12px;color:#64748b">Live tasks display inside their matching engine box below</span><button onclick="clearCompleted()" style="background:#334155;color:#fff;padding:7px 12px;font-size:12px">🧹 Clear Finished</button></div></div><div class="engine-box"><div class="engine-title"><span style="color:var(--purple)">💿 Engine 1: Remote Upload to VPS Disk (Single Connection)</span></div><div class="input-group"><input type="text" id="url_disk" placeholder="Paste link to remote upload sequentially (single connection) to VPS disk..."><button onclick="addFile('disk')" style="background:var(--purple)">Remote Upload (Single)</button></div><div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#94a3b8"><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="disk_autodrv" style="width:auto;min-width:0"> Auto-Mirror to Drive</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="disk_delafter" style="width:auto;min-width:0"> Free Local After Drive Mirror</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="disk_autotg" style="width:auto;min-width:0"> Auto-Send to Telegram</label></div><div class="engine-tasks" id="tasks_e1"></div></div><div class="engine-box"><div class="engine-title"><span style="color:var(--ram)">⚡ Engine 2: Convert Link to Proxy Link (Single Connection)</span></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_ram" placeholder="Paste link to convert into a single-connection VPS proxy stream..."><button onclick="addFile('ram')" style="background:var(--ram);color:#000">Convert to Proxy Link</button></div><div class="engine-tasks" id="tasks_e2"></div></div><div class="engine-box"><div class="engine-title"><span style="color:var(--multi)">🚀 Engine 3: Remote Upload to VPS Disk (Multi Connection)</span></div><div class="input-group"><input type="text" id="url_multi" placeholder="Paste link to remote upload via multi-connection swarm to VPS disk..."><button onclick="addFile('multi')" style="background:var(--multi);color:#000">Remote Upload (Multi)</button></div><div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#94a3b8"><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="multi_autodrv" style="width:auto;min-width:0"> Auto-Mirror to Drive</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="multi_delafter" style="width:auto;min-width:0"> Free Local After Drive Mirror</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="multi_autotg" style="width:auto;min-width:0"> Auto-Send to Telegram</label></div><div class="engine-tasks" id="tasks_e3"></div></div><div class="engine-box"><div class="engine-title"><span style="color:var(--swarm)">🌪️ Engine 4: Convert Link to Proxy Link (Multi Connection)</span></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_swarm" placeholder="Paste link to convert into a multi-connection RAM proxy link..."><button onclick="addFile('swarm')" style="background:var(--swarm);color:#fff">Convert to Multi Proxy</button></div><div class="engine-tasks" id="tasks_e4"></div></div><div class="engine-box" style="border-color:#0ea5e9"><div class="engine-title"><span style="color:#38bdf8">📚 Batch URL Queue (Multi-Link Concurrency Manager)</span></div><textarea id="batch_urls" rows="3" placeholder="Paste multiple URLs (one per line) to queue automatically..." style="width:100%;box-sizing:border-box;font-family:monospace;font-size:13px;margin-bottom:10px"></textarea><div class="input-group"><select id="batch_type"><option value="multi">Engine 3: Remote Upload (Multi)</option><option value="disk">Engine 1: Remote Upload (Single)</option><option value="ram">Engine 2: Proxy Link (Single)</option><option value="swarm">Engine 4: Proxy Link (Multi)</option><option value="drive">No. 5: Google Drive Direct (GDrive + VPS Link)</option><option value="drive_swarm">No. 6: Google Drive Swarm (GDrive + VPS Link)</option><option value="mega_upload">No. 7: Upload URL to Mega.nz (Mega + VPS Link)</option><option value="mega">Mega.nz Link Download -&gt; VPS</option><option value="live">Engine 10: Live Stream -&gt; MKV</option></select><select id="batch_conc" style="max-width:190px"><option value="1">1 Concurrent</option><option value="2" selected>2 Concurrent</option><option value="3">3 Concurrent</option><option value="4">4 Concurrent</option><option value="5">5 Concurrent</option></select><button onclick="submitBatch()" style="background:#0ea5e9;color:#000">📥 Queue Batch</button></div><div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#94a3b8"><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="batch_autodrv" style="width:auto;min-width:0"> Auto-Mirror to Drive</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="batch_delafter" style="width:auto;min-width:0"> Free Local After Mirror</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="batch_autotg" style="width:auto;min-width:0"> Auto-Send to Telegram</label></div><div id="batch_msg" style="font-size:12px;color:#10b981;margin-top:8px"></div><div id="batch_summary" style="font-size:12px;color:#94a3b8;margin-top:4px"></div></div><div class="engine-box" style="border-color:#ef4444"><div class="engine-title"><span style="color:#f87171">📺 Engine 10: Live &amp; VOD Stream Downloader (On-the-Fly Growing .MKV)</span></div><div class="input-group"><input type="text" id="url_live" placeholder="Paste .m3u8 (HLS), .mpd (DASH), .m3u, RTMP, RTSP, or video page URL..."><select id="live_qual" style="max-width:150px"><option value="best">Best Quality</option><option value="1080">Max 1080p</option><option value="720">Max 720p</option><option value="480">Max 480p</option><option value="audio">Audio Only</option></select><button onclick="addLiveStream()" style="background:#ef4444;color:#fff">🎬 Stream &amp; Remux to MKV</button></div><div class="input-group" style="margin-bottom:8px"><input type="text" id="live_headers" placeholder="Optional Headers (e.g. Referer: https://... | Cookie: ... | User-Agent: ...)" style="font-size:13px;padding:10px"></div><div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#94a3b8;margin-bottom:6px"><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="live_subs" style="width:auto;min-width:0"> Embed Subtitles</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="live_autodrv" style="width:auto;min-width:0"> Auto-Mirror to Drive</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="live_delafter" style="width:auto;min-width:0"> Free Local After Mirror</label><label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="live_autotg" style="width:auto;min-width:0"> Auto-Send to Telegram</label></div><div style="font-size:12px;color:#94a3b8">Supports HLS/DASH/M3U/RTMP/HTTPS with ffmpeg + streamlink + yt-dlp fallback, Pause/Resume &amp; immediate growing <code>.mkv</code> playback/download. DRM/Widevine streams cannot be decrypted and will report an error.</div><div class="engine-tasks" id="tasks_e10"></div></div><div class="engine-box" style="border-color:#10b981"><div class="engine-title"><span style="color:#10b981">📡 Engine 5: Direct Transfer (P2P RAM &amp; Disk Relay)</span></div><div class="input-group" style="margin-bottom:10px"><div style="flex:1;background:#000;border:1px solid #333;border-radius:8px;padding:5px"><div style="color:#aaa;font-size:11px;padding-left:10px">Box 1: Direct P2P</div><input type="file" id="file_p2p" multiple style="border:none;width:100%;color:#fff;font-size:14px;padding:5px 10px"></div><button onclick="initUpload('p2p')" style="background:#10b981;color:#000">Generate P2P Link</button></div><div class="input-group" style="margin-bottom:10px"><div style="flex:1;background:#000;border:1px solid #333;border-radius:8px;padding:5px"><div style="color:#aaa;font-size:11px;padding-left:10px">Box 2: Disk Buffered</div><input type="file" id="file_disk_relay" multiple style="border:none;width:100%;color:#fff;font-size:14px;padding:5px 10px"></div><button onclick="initUpload('disk_relay')" style="background:#059669;color:#fff">Generate Disk Link</button></div><div class="input-group" style="margin-bottom:12px"><div style="flex:1;background:#000;border:1px solid #333;border-radius:8px;padding:5px"><div style="color:#aaa;font-size:11px;padding-left:10px">Box 3: Direct Folder Upload</div><input type="file" id="file_folder" webkitdirectory directory multiple style="border:none;width:100%;color:#fff;font-size:14px;padding:5px 10px"></div><button onclick="initUpload('folder')" style="background:#047857;color:#fff">Upload Folder</button></div><div style="border-top:1px solid #2d3748;padding-top:12px"><div style="font-size:12px;color:#10b981;font-weight:700;margin-bottom:8px">Box 4: Guest Upload Dropzone Link (Shareable External Drop Portal):</div><div class="input-group" style="margin-bottom:8px"><input type="text" id="drop_lbl" placeholder="Folder Label (e.g. client_docs)" style="padding:10px;font-size:13px"><select id="drop_exp" style="max-width:140px;padding:10px;font-size:13px"><option value="24h">24 Hours</option><option value="1h">1 Hour</option><option value="7d">7 Days</option><option value="never">Never</option></select><input type="number" id="drop_max" value="10" min="1" max="500" placeholder="Max files" style="max-width:110px;padding:10px;font-size:13px"><input type="password" id="drop_pw" placeholder="Optional Password" style="max-width:160px;padding:10px;font-size:13px"><button onclick="createDrop()" style="background:#10b981;color:#000;padding:10px 14px;font-size:13px">🎁 Create Drop Link</button></div><div id="drop_list"></div></div><div class="engine-tasks" id="tasks_e5"></div></div><div class="engine-box" style="border-color:var(--drive)"><div class="engine-title"><span style="color:var(--drive)">☁️ Engine 6: Google One &amp; Drive Cloud Backend (No. 5 &amp; No. 6 — GDrive + VPS Links)</span> <span class="status-dot" id="drive_dot" style="margin-left:10px"></span></div><div id="drive_auth_panel" style="display:flex;flex-direction:column;gap:10px;margin-bottom:15px"><div class="input-group" style="margin-bottom:0"><input type="text" id="drive_cid" placeholder="🔑 Client ID..."></div><div class="input-group" style="margin-bottom:0"><input type="password" id="drive_csec" placeholder="🔑 Client Secret..."></div><div class="input-group" style="margin-bottom:0"><input type="password" id="drive_rt" placeholder="🔑 Refresh Token..."></div><button onclick="connectDrive()" style="background:#4b5563;color:#fff;width:100%">Save to Server Vault &amp; Connect</button></div><div id="drive_connected_panel" style="display:none;margin-bottom:15px;align-items:center;gap:10px;background:#0d1117;padding:15px;border-radius:8px;border:1px solid var(--success)"><span id="drive_email" style="color:var(--success);font-weight:700;flex:1">✅ Server Vault Active. Connected to Drive.</span><button onclick="disconnectDrive()" class="btn-red">Delete Server Vault Keys</button></div><div class="input-group" style="margin-bottom:10px"><input type="text" id="drive_folder_id" placeholder="Optional: Destination Google Drive Folder Link or ID (leave blank for Root)..."></div><div class="input-group" style="margin-bottom:10px"><input type="text" id="url_drive" placeholder="No. 5: Single-Thread Upload to Drive (returns Direct GDrive + VPS Link)..."><button onclick="addFile('drive')" style="background:var(--drive);color:#000">No. 5: Upload (RAM)</button></div><div class="input-group" style="margin-bottom:10px"><input type="text" id="url_drive_swarm" placeholder="No. 6: Multi-Thread Swarm Upload to Drive (returns Direct GDrive + VPS Link)..."><button onclick="addFile('drive_swarm')" style="background:var(--drive);color:#000">No. 6: Swarm Upload</button></div><div class="input-group" style="margin-bottom:10px"><input type="text" id="url_drive_zip" placeholder="Box 3: Link to Drive Folder, ZIP, RAR..."><button onclick="listDriveArchive()" style="background:var(--drive);color:#000">Stream Contents</button></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_drive_direct" placeholder="Box 4: Paste Drive Link to Generate Direct Link..."><button onclick="addFile('drive_direct')" style="background:var(--drive);color:#000">Generate Link</button></div><div id="zip_contents" style="margin-top:10px;display:none;background:#0d1117;padding:15px;border-radius:8px;border:1px solid var(--success)"></div><div class="engine-tasks" id="tasks_e6"></div></div><div class="engine-box" style="border-color:#ef4444"><div class="engine-title"><span style="color:#f87171">🟥 Engine 7: Mega.nz Cloud Upload &amp; Downloader (No. 7 — Mega + VPS Links)</span> <span class="status-dot" id="mega_dot" style="margin-left:8px" title="Mega Vault Status"></span><span id="mega_info" style="font-size:12px;color:#94a3b8;font-weight:600">Public links active</span></div><div id="mega_auth_panel" class="input-group" style="margin-bottom:10px"><input type="text" id="mega_email" placeholder="Mega Email..."><input type="password" id="mega_pw" placeholder="Mega Password..."><input type="text" id="mega_2fa" placeholder="2FA Code (if enabled)" style="max-width:170px"><button onclick="connectMega()" style="background:#ef4444;color:#fff">Connect Mega</button></div><div id="mega_connected_panel" style="display:none;margin-bottom:10px;align-items:center;gap:10px;background:#0d1117;padding:10px 14px;border-radius:8px;border:1px solid #ef4444"><span id="mega_acc_lbl" style="color:#10b981;font-weight:700;flex:1"></span><button onclick="disconnectMega()" class="btn-red" style="padding:6px 10px;font-size:12px">Disconnect Mega</button></div><div class="input-group" style="margin-bottom:10px"><input type="text" id="url_mega_upload" placeholder="No. 7: Paste HTTP/HTTPS file URL to upload to Mega.nz (+ keep VPS Resume link)..."><button onclick="addFile('mega_upload')" style="background:#ef4444;color:#fff">⬆ No. 7: Upload URL -&gt; Mega</button></div><div class="input-group" style="margin-bottom:10px"><input type="file" id="mega_file_up" style="padding:9px;font-size:13px"><button onclick="uploadMegaFile()" style="background:#dc2626;color:#fff">⬆ Upload Computer File -&gt; Mega</button></div><div class="input-group" style="margin-bottom:10px"><select id="mega_local_pick"><option value="">-- Select existing file in /downloads to upload to Mega --</option></select><button onclick="loadMegaPicker()" style="background:#334155;padding:9px 12px;font-size:12px">↻ Refresh</button><button onclick="mirrorLocalMega()" style="background:#b91c1c;color:#fff">⬆ Upload VPS File -&gt; Mega</button></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_mega" placeholder="Download from Mega.nz: Paste https://mega.nz/file/... or folder link..."><button onclick="addFile('mega')" style="background:#991b1b;color:#fff">⬇ Download from Mega</button></div><div class="engine-tasks" id="tasks_e7"></div></div><div class="engine-box" style="border-color:var(--gofile)"><div class="engine-title" style="justify-content:space-between"><span style="color:var(--gofile)">📂 Engine 15: Gofile.io VLC Streaming &amp; Downloader <span class="status-dot" id="gofile_dot" style="margin-left:8px"></span></span><button id="gf_proxy_btn" onclick="toggleGofileProxy()" style="padding:6px 11px;font-size:12px;background:#334155">Public Proxy Fallback: OFF</button></div><div id="gofile_auth_panel" style="display:flex;flex-direction:column;gap:10px;margin-bottom:15px"><div class="input-group" style="margin-bottom:0"><input type="password" id="gofile_token" placeholder="🔑 Gofile Account Token..."></div><button onclick="connectGofile()" style="background:#4b5563;color:#fff;width:100%">Save to Server Vault &amp; Connect</button></div><div id="gofile_connected_panel" style="display:none;margin-bottom:15px;align-items:center;gap:10px;background:#0d1117;padding:15px;border-radius:8px;border:1px solid var(--gofile)"><span id="gofile_info" style="color:var(--gofile);font-weight:700;flex:1">✅ Server Vault Active. Connected to Gofile.</span><button onclick="disconnectGofile()" class="btn-red">Delete Token</button></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_gofile" placeholder="Paste Gofile Link (e.g. https://gofile.io/d/xxxxxx or direct link)..."><button onclick="listGofileArchive()" style="background:var(--gofile);color:#000">Stream Contents</button></div><div id="gofile_contents" style="margin-top:10px;display:none;background:#0d1117;padding:15px;border-radius:8px;border:1px solid var(--gofile)"></div><div class="engine-tasks" id="tasks_gofile"></div></div><div class="engine-box" style="border-color:#f59e0b"><div class="engine-title"><span style="color:#f59e0b">📦 Engine 8: Archive Extractor</span></div><div class="input-group" style="margin-bottom:0"><input type="text" id="url_engine8" placeholder="Paste direct link to ZIP, RAR, 7Z, TAR archive file..."><button onclick="listEngine8Archive()" style="background:#f59e0b;color:#000">Inspect &amp; Extract Archive</button></div><div id="engine8_contents" style="margin-top:10px;display:none;background:#0d1117;padding:15px;border-radius:8px;border:1px solid #f59e0b"></div></div><div class="engine-box" style="border-color:#06b6d4"><div class="engine-title" style="justify-content:space-between"><span style="color:#06b6d4">📋 Engine 9: Private Pastebin &amp; Code Snippet Hub</span><a href="/paste" target="_blank" style="text-decoration:none;background:#06b6d4;color:#000;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:700">Open Full Studio &amp; API Docs ↗</a></div><div class="input-group"><input type="text" id="paste_title" placeholder="Title / Filename (e.g. setup.sh, error.log)..." style="min-width:200px"><select id="paste_lang" style="max-width:150px"><option value="auto">Auto Lang</option><option value="bash">Bash</option><option value="python">Python</option><option value="json">JSON</option><option value="yaml">YAML</option><option value="nginx">Nginx</option><option value="javascript">JS</option><option value="html">HTML</option><option value="sql">SQL</option><option value="markdown">Markdown</option><option value="text">Plain Text</option></select><select id="paste_exp" style="max-width:170px"><option value="7d">Expires: 7 Days</option><option value="1h">Expires: 1 Hour</option><option value="24h">Expires: 24 Hours</option><option value="30d">Expires: 30 Days</option><option value="never">Never Expires</option><option value="burn">🔥 Burn After Reading</option></select><input type="password" id="paste_pw" placeholder="Optional Password..." style="max-width:190px"></div><textarea id="paste_body" rows="4" placeholder="Paste code, logs, configs, or notes here..." style="width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #333;background:#000;color:#00ffcc;font-family:monospace;font-size:13px;resize:vertical;outline:none;margin-bottom:10px"></textarea><div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center"><button onclick="createDashPaste()" style="background:#06b6d4;color:#000">🚀 Create Paste Link</button><input type="file" id="paste_file_in" onchange="loadPasteFile(this)" style="max-width:240px;padding:8px;font-size:12px"><span id="paste_res" style="flex:1"></span></div><div id="dash_pastes" style="margin-top:12px"></div></div><div class="engine-box" style="border-color:#e11d48"><div class="engine-title" style="justify-content:space-between"><span style="color:#fb7185">📄 Engine 11: All-in-One Office PDF Toolkit (Stirling-PDF)</span><a href="/pdf/" target="_blank" style="text-decoration:none;background:#e11d48;color:#fff;padding:8px 14px;border-radius:6px;font-size:13px;font-weight:700">Open Stirling-PDF Studio ↗</a></div><div style="font-size:13px;color:#94a3b8">Private offline-capable PDF suite: Merge, Split, Compress, OCR, Watermark, Sign, Password-Protect, and convert PDF ↔ Word/Images directly inside your VPS without external uploads.</div></div><div class="engine-box" style="border-color:#6366f1"><div class="engine-title" style="justify-content:space-between"><span style="color:#818cf8">🧰 Engine 12: IT-Tools, URL Shortener &amp; Image Compressor</span><div style="display:flex;gap:8px;flex-wrap:wrap"><a href="/it-tools/qrcode-generator" target="_blank" style="text-decoration:none;background:#4f46e5;color:#fff;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:700">📱 QR Generator ↗</a><a href="/it-tools/" target="_blank" style="text-decoration:none;background:#6366f1;color:#fff;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:700">Launch 80+ IT-Tools ↗</a></div></div><div class="input-group"><input type="text" id="sl_url" placeholder="Long URL to shorten (https://...)"><input type="text" id="sl_code" placeholder="Custom slug (optional e.g. invoice)" style="max-width:230px"><button onclick="createShortlink()" style="background:#6366f1;color:#fff">🔗 Shorten Link</button></div><div id="sl_list" style="margin-bottom:14px"></div><div style="border-top:1px solid #2d3748;padding-top:12px"><div style="font-size:12px;color:#94a3b8;font-weight:700;margin-bottom:8px">🖼️ Image Compressor &amp; Bulk Watermark / EXIF-Strip Studio (WEBP / JPEG / PNG):</div><div class="input-group" style="margin-bottom:6px"><input type="file" id="img_in" accept="image/*" multiple style="padding:9px;font-size:13px"><select id="img_fmt" style="max-width:115px"><option value="WEBP">WEBP</option><option value="JPEG">JPEG</option><option value="PNG">PNG</option></select><input type="number" id="img_q" value="80" min="10" max="95" placeholder="Quality" style="max-width:95px"><input type="number" id="img_w" value="0" min="0" placeholder="Max Width" style="max-width:115px"><input type="text" id="img_wm" placeholder="Watermark text (optional)" style="max-width:180px"><button onclick="compressImg()" style="background:#8b5cf6;color:#fff">⚡ Single / Bulk ZIP</button></div><div style="font-size:11px;color:#64748b">Select 1 image for instant file download, or multiple images to strip EXIF, watermark &amp; download a compressed .ZIP pack.</div><div id="img_res" style="font-size:12px;color:#10b981;margin-top:6px"></div></div></div><div class="engine-box" style="border-color:#ef4444"><div class="engine-title" style="justify-content:space-between"><span style="color:#f87171">🎬 Engine 13: JS Player, M3U Playlist &amp; ffmpeg Media Studio</span><div style="display:flex;gap:8px;flex-wrap:wrap"><a href="/player" target="_blank" style="text-decoration:none;background:#ef4444;color:#fff;padding:7px 14px;border-radius:6px;font-size:12px;font-weight:700">▶ Open JS Player ↗</a><a href="/playlist.m3u" target="_blank" style="text-decoration:none;background:#334155;color:#fff;padding:7px 12px;border-radius:6px;font-size:12px;font-weight:700">⬇ Export .m3u</a><button onclick="copyM3uLink()" style="padding:7px 12px;font-size:12px;background:#0ea5e9;color:#000">📋 Copy M3U Network URL</button></div></div><div style="font-size:13px;color:#94a3b8;margin-bottom:12px">Streams <code>/downloads</code>, Engine 10 growing <code>.mkv</code> streams, active proxy tasks, and mounted Drive/Gofile folders cleanly in JS Player / VLC — plus quick background ffmpeg Remux / Compress / MP3 / Trim tools.</div><div class="input-group" style="margin-bottom:8px"><select id="fx_pick"><option value="">-- Select media file in /downloads (or click Refresh) --</option></select><button onclick="loadFxPicker()" style="background:#334155;padding:9px 12px;font-size:12px">↻ Refresh Files</button><select id="fx_op" style="max-width:210px" onchange="document.getElementById('fx_trim_box').style.display=(this.value==='trim'?'flex':'none')"><option value="remux_mp4">Fast Remux → .mp4</option><option value="compress_tg">Compress 720p for Telegram</option><option value="extract_audio">Extract Audio (.mp3)</option><option value="trim">Trim / Cut Clip</option></select><button onclick="runMediaFx()" style="background:#ef4444;color:#fff">⚡ Run Media Studio</button></div><div id="fx_trim_box" class="input-group" style="display:none;margin-bottom:8px"><input type="text" id="fx_start" value="00:00:00" placeholder="Start HH:MM:SS" style="font-size:13px;padding:9px"><input type="text" id="fx_dur" value="00:01:00" placeholder="Duration HH:MM:SS" style="font-size:13px;padding:9px"></div><div class="engine-tasks" id="tasks_e13"></div></div><div class="engine-box" style="border-color:#a855f7"><div class="engine-title" style="justify-content:space-between"><span style="color:#c084fc">📥 Engine 14: Aria2 Unified Bridge 16 Thread Downloader</span><a href="/aria2" target="_blank" style="text-decoration:none;background:#a855f7;color:#fff;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:700">Open AriaNg Full UI ↗</a></div><div class="input-group" style="margin-bottom:0"><input type="text" id="aria2_url" placeholder="Paste HTTP/HTTPS/FTP URL or magnet:?xt=urn:..."><button onclick="addAria2()" style="background:#a855f7;color:#fff">📥 Send to Aria2</button></div><div class="engine-tasks" id="tasks_aria2"></div></div><div class="engine-box" style="border-color:#0284c7"><div class="engine-title" style="justify-content:space-between"><span style="color:#38bdf8">🧩 VPS Utility &amp; Ops Suite (Docker, PairDrop, Analytics, AI Hub, WireGuard)</span></div><div style="display:flex;gap:10px;flex-wrap:wrap"><a class="pill" href="/docker" target="_blank" style="background:#0284c7;padding:9px 14px;font-size:13px">🐳 Engine 27: Docker &amp; Old-Build Pruner ↗</a><a class="pill" href="/pairdrop/" target="_blank" style="background:#db2777;padding:9px 14px;font-size:13px">📡 PairDrop Local/LAN Share ↗</a><a class="pill" href="/ai" target="_blank" style="background:#7c3aed;padding:9px 14px;font-size:13px">🤖 Engine 30: AI Document &amp; Subtitle Hub ↗</a><a class="pill" href="/analytics" target="_blank" style="background:#d97706;padding:9px 14px;font-size:13px">📊 Weekly Storage &amp; Traffic Analytics ↗</a><a class="pill" href="/security" target="_blank" style="background:#059669;padding:9px 14px;font-size:13px">🛡️ Security, Sessions &amp; Audit ↗</a><a class="pill" href="#" onclick="window.open(window.location.protocol+'//'+window.location.hostname+':51821','_blank');return false" style="background:#334155;padding:9px 14px;font-size:13px">🔐 WireGuard VPN (wg-easy :51821) ↗</a></div></div><div class="engine-box" id="other_box" style="display:none;border-color:#64748b"><div class="engine-title"><span style="color:#94a3b8">⚙️ Other Tasks</span></div><div class="engine-tasks" id="tasks_other"></div></div><div id="qr_modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.8);z-index:9999;justify-content:center;align-items:center" onclick="if(event.target===this)this.style.display='none'"><div style="background:#14171f;border:1px solid #334155;border-radius:12px;padding:24px;text-align:center;max-width:340px;width:90%"><div id="qr_title" style="font-weight:700;margin-bottom:12px;color:#00ffcc;word-break:break-all;font-size:13px"></div><img id="qr_img" style="background:#fff;padding:10px;border-radius:8px;width:220px;height:220px"><div style="margin-top:14px;display:flex;gap:8px;justify-content:center"><a id="qr_dl" download="qrcode.png" style="background:#10b981;color:#000;padding:8px 14px;border-radius:6px;text-decoration:none;font-weight:700;font-size:12px">⬇ Save PNG</a><button onclick="document.getElementById('qr_modal').style.display='none'" style="background:#334155;padding:8px 14px;font-size:12px">Close</button></div></div></div><script>
 const PASTE_KEY_VAL = __PASTE_KEY_DASH__;
 window.taskFilter = "all";
 window._lastFiles = [];
@@ -2732,6 +2896,9 @@ async function compressImg(){let files=[...(document.getElementById("img_in").fi
 function copyM3uLink(){let u=window.location.origin+"/playlist.m3u"+(PASTE_KEY_VAL?"?key="+encodeURIComponent(PASTE_KEY_VAL):"");if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(u).then(()=>alert("Copied M3U Playlist URL!"));else prompt("M3U URL:",u)}
 function clearCompleted(){fetch("/api/clear_completed",{method:"POST"})}
 async function loadFxPicker(){let r=await fetch("/api/player/media");if(!r.ok)return;let d=await r.json();let sel=document.getElementById("fx_pick");if(!sel)return;let dl=(d.items||[]).filter(x=>x.source==="Downloads");sel.innerHTML='<option value="">-- Select media file in /downloads ('+dl.length+' found) --</option>'+dl.map(x=>`<option value="${esc(x.title)}">${esc(x.title)} (${(x.size/1048576).toFixed(1)} MB)</option>`).join("")}
+async function loadMegaPicker(){try{let r=await fetch("/api/local_files");if(!r.ok)return;let d=await r.json();let sel=document.getElementById("mega_local_pick");if(!sel)return;let items=d.items||[];sel.innerHTML='<option value="">-- Select existing file in /downloads ('+items.length+' found) --</option>'+items.map(x=>`<option value="${esc(x.rel)}">${esc(x.rel)} (${(x.size/1048576).toFixed(1)} MB)</option>`).join("")}catch(e){}}
+async function uploadMegaFile(){let inp=document.getElementById("mega_file_up");let f=inp&&inp.files&&inp.files[0];if(!f)return alert("Select a file first!");let fd=new FormData();fd.append("file",f);inp.value="";let r=await fetch("/api/mega/upload_file",{method:"POST",body:fd});let d=await r.json();if(!d.success)alert(d.error||"Mega upload failed")}
+async function mirrorLocalMega(){let sel=document.getElementById("mega_local_pick");let rel=sel?sel.value:"";if(!rel)return alert("Select a /downloads file first!");let r=await fetch("/files/action_mega",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({rel_path:rel})});let d=await r.json();if(!d.success)alert(d.error||"Mega upload failed")}
 async function runMediaFx(){let rel=document.getElementById("fx_pick").value;if(!rel)return alert("Select a media file first!");let op=document.getElementById("fx_op").value;let r=await fetch("/api/media_fx",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({rel_path:rel,op,start:document.getElementById("fx_start").value,duration:document.getElementById("fx_dur").value})});let d=await r.json();if(!d.success)alert(d.error||"Failed to start Media Studio job")}
 async function addAria2(){let u=document.getElementById("aria2_url").value.trim();if(!u)return;document.getElementById("aria2_url").value="";let r=await fetch("/api/aria2_add",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url:u})});let d=await r.json();if(!d.success)alert(d.error||"Aria2 error");pollAria2()}
 async function aria2Act(gid,act){await fetch(`/api/aria2_action/${encodeURIComponent(gid)}/${act}`,{method:"POST"});pollAria2()}
@@ -2744,10 +2911,10 @@ function loadPasteFile(inp){let f=inp.files[0];if(!f)return;let r=new FileReader
 async function createDashPaste(){let c=document.getElementById("paste_body").value;if(!c)return alert("Paste content required!");let exp=document.getElementById("paste_exp").value;let payload={title:document.getElementById("paste_title").value,lang:document.getElementById("paste_lang").value,expires:exp,burn:exp==="burn",password:document.getElementById("paste_pw").value,content:c};let r=await fetch("/api/paste",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});let d=await r.json();if(d.success){document.getElementById("paste_body").value="";document.getElementById("paste_pw").value="";document.getElementById("paste_res").innerHTML=`<div class="link-box" style="margin-top:0;padding:6px"><input type="text" id="new_p_url" value="${esc(d.url)}" readonly onclick="this.select()"><button onclick="copyToBox('new_p_url')" style="background:var(--success);color:#000">Copy</button><a href="${esc(d.url)}" target="_blank" style="color:#06b6d4;font-weight:700;padding:0 8px;text-decoration:none">Open</a></div>`;loadDashPastes()}else alert("Error: "+(d.error||"Failed"))}
 async function deleteDashPaste(id){await fetch("/api/paste/"+id+"/delete",{method:"POST"});loadDashPastes()}
 function loadDashPastes(){fetch("/api/pastes").then(e=>e.json()).then(d=>{let box=document.getElementById("dash_pastes");if(!box)return;let list=(d.pastes||[]).slice(0,5);if(!list.length){box.innerHTML="";return}let h='<div style="font-size:12px;color:#94a3b8;margin-bottom:6px;font-weight:700">Recent Pastes:</div>';list.forEach(p=>{let u=window.location.origin+"/p/"+esc(p.id);let tags=(p.burn?"🔥 ":"")+(p.has_pw?"🔒 ":"")+"["+esc(p.lang)+"]";h+=`<div class="zip-item" style="font-size:13px"><span>${tags} <a href="${u}" target="_blank" style="color:#06b6d4;text-decoration:none;font-weight:700">${esc(p.title||p.id)}</a> <span style="color:#64748b">(${p.size} B)</span></span><div style="display:flex;gap:6px"><button onclick="navigator.clipboard.writeText('${u}');alert('Copied!')" style="padding:5px 10px;font-size:12px">Copy</button><button onclick="navigator.clipboard.writeText('${u}/raw');alert('Copied Raw!')" style="padding:5px 10px;font-size:12px;background:#334155">Raw</button><button onclick="showQr('${u}','Paste QR')" style="padding:5px 10px;font-size:12px;background:#4f46e5">📱 QR</button><button onclick="deleteDashPaste('${esc(p.id)}')" class="btn-red" style="padding:5px 10px;font-size:12px">Del</button></div></div>`});box.innerHTML=h})}
-const TYPE_BOX_MAP={DISK:"tasks_e1",RAM:"tasks_e2",MULTI:"tasks_e3",SWARM:"tasks_e4",P2P:"tasks_e5",DISK_RELAY:"tasks_e5",FOLDER:"tasks_e5",DRIVE:"tasks_e6",DRIVE_SWARM:"tasks_e6",DRIVE_DIRECT:"tasks_e6",MEGA:"tasks_e6",GOFILE:"tasks_e7",LIVE:"tasks_e10",MEDIA_FX:"tasks_e13"};
-const ALL_TASK_BOXES=["tasks_e1","tasks_e2","tasks_e3","tasks_e4","tasks_e5","tasks_e6","tasks_e7","tasks_e10","tasks_e13","tasks_other"];
-function renderAllTasks(files){let buckets={};ALL_TASK_BOXES.forEach(b=>buckets[b]="");let now=Date.now();if(!window.sp)window.sp={};let cAll=0,cAct=0,cDone=0,cErr=0,cBatchQ=0;files.forEach(d=>{let st=d.status||"";let isErr=st.startsWith("Error")||st.startsWith("Interrupted")||st.startsWith("Blocked")||st==="Stopped";let isDone=!isErr&&(st.startsWith("Completed")||st.startsWith("Ready"));let isAct=!isDone&&!isErr;cAll++;if(isAct)cAct++;else if(isDone)cDone++;else cErr++;if(st.startsWith("Queued (Batch"))cBatchQ++;if(window.taskFilter==="active"&&!isAct)return;if(window.taskFilter==="done"&&!isDone)return;if(window.taskFilter==="err"&&!isErr)return;let stx="",etaTxt="";let downMB=(d.down/1048576).toFixed(2);let totMB=d.total?(d.total/1048576).toFixed(2):"∞";if(d.down>0&&(d.total===0||d.down<d.total)){if(!window.sp[d.id])window.sp[d.id]={d:d.down,t:now,s:0};let dd=d.down-window.sp[d.id].d,dt=(now-window.sp[d.id].t)/1e3;if(dt>=1){window.sp[d.id].s=dd>0?dd/dt/1048576:0;window.sp[d.id].d=d.down;window.sp[d.id].t=now}if(window.sp[d.id].s>0){stx=" ⚡ "+window.sp[d.id].s.toFixed(1)+" MB/s";if(d.total>d.down){let eta=fmtEta((d.total-d.down)/(window.sp[d.id].s*1048576));if(eta)etaTxt=" · ⏱ "+eta}}}let th=d.active_threads>0?` <span style="color:#06b6d4">[${d.active_threads} Threads]</span>`:"";let m=d.total?Math.min(100,Math.round((d.down/d.total)*100))+"%":"Growing";let f=d.total?`<progress value="${d.down}" max="${d.total}"></progress>`:"";let u=encodeURIComponent(d.name);let y=window.location.origin+"/stream/"+esc(d.id)+"/"+u;let extUrl=d.gofile_url||d.mega_url||"";let extBox=extUrl?`<div class="link-box" style="margin-top:6px"><input type="text" id="ex_${esc(d.id)}" value="${esc(extUrl)}" readonly onclick="this.select()"><button onclick="copyToBox('ex_${esc(d.id)}')">Copy Cloud URL</button></div>`:"";let isPaused=st==="Paused";let isCanPause=!isDone&&!isErr&&!isPaused&&(d.type==="DISK"||d.type==="MULTI"||d.type==="LIVE"||d.type==="MEGA");let pauseBtn=isCanPause?`<button onclick="triggerAction('${esc(d.id)}','pause')" style="background:#f59e0b;color:#000">⏸ Pause</button>`:"";let resumeBtn=isPaused?`<button onclick="triggerAction('${esc(d.id)}','resume')" style="background:#10b981;color:#000">▶ Resume</button>`:"";let retryBtn=(isErr&&d.type!=="P2P"&&d.type!=="DISK_RELAY"&&d.type!=="FOLDER")?`<button onclick="triggerAction('${esc(d.id)}','retry')" style="background:var(--warn);color:#000">🔄 Retry</button>`:"";let dismissBtn=(isDone||isErr)?`<button onclick="triggerAction('${esc(d.id)}','dismiss')" style="background:#334155;color:#fff">Dismiss</button>`:"";let playBtn=(d.type==="LIVE"||st.startsWith("Completed")||st.startsWith("Ready"))?`<a href="/player?play=${encodeURIComponent('/stream/'+d.id+'/'+u+'?inline=1')}&title=${u}" target="_blank" style="text-decoration:none;background:#ef4444;color:#fff;padding:10px 14px;border-radius:8px;font-weight:700;font-size:13px">▶ Play</a>`:"";let stopLbl=(isDone||isErr)?"Delete File":"Abort";let card=`<div class="file-card"><div class="file-name">[${esc(d.type.toUpperCase())}] ${esc(d.name)}</div><div class="file-status">${esc(st)} - ${m} (${downMB} MB / ${totMB} MB)${stx}${etaTxt}${th}</div>${f}<div class="link-box"><input type="text" id="l_${esc(d.id)}" value="${esc(y)}" readonly onclick="this.select()"><button onclick="copyToBox('l_${esc(d.id)}')">Copy</button><button onclick="showQr('${esc(y)}','${esc(d.name)}')" style="background:#4f46e5;padding:7px 10px;font-size:12px">📱 QR</button></div>${extBox}<div class="btn-group">${playBtn}${pauseBtn}${resumeBtn}${retryBtn}${dismissBtn}<button class="btn-red" onclick="triggerAction('${esc(d.id)}','stop')">${stopLbl}</button></div></div>`;let boxId=TYPE_BOX_MAP[String(d.type||"").toUpperCase()]||"tasks_other";buckets[boxId]+=card});document.getElementById("cnt_all").innerText=cAll;document.getElementById("cnt_active").innerText=cAct;document.getElementById("cnt_done").innerText=cDone;document.getElementById("cnt_err").innerText=cErr;let bs=document.getElementById("batch_summary");if(bs)bs.innerText=cBatchQ>0?`⏳ ${cBatchQ} batch item(s) waiting in queue (cards display inside their target engine box).`:"";ALL_TASK_BOXES.forEach(b=>{let el=document.getElementById(b);if(el)el.innerHTML=buckets[b]});let ob=document.getElementById("other_box");if(ob)ob.style.display=buckets.tasks_other?"block":"none"}
-checkDriveStatus();checkMegaStatus();checkGofileStatus();loadDashPastes();loadGuards();loadShortlinks();loadDrops();loadFxPicker();pollAria2();
+const TYPE_BOX_MAP={DISK:"tasks_e1",RAM:"tasks_e2",MULTI:"tasks_e3",SWARM:"tasks_e4",P2P:"tasks_e5",DISK_RELAY:"tasks_e5",FOLDER:"tasks_e5",DRIVE:"tasks_e6",DRIVE_SWARM:"tasks_e6",DRIVE_DIRECT:"tasks_e6",MEGA:"tasks_e7",MEGA_UPLOAD:"tasks_e7",GOFILE:"tasks_gofile",LIVE:"tasks_e10",MEDIA_FX:"tasks_e13"};
+const ALL_TASK_BOXES=["tasks_e1","tasks_e2","tasks_e3","tasks_e4","tasks_e5","tasks_e6","tasks_e7","tasks_gofile","tasks_e10","tasks_e13","tasks_other"];
+function renderAllTasks(files){let buckets={};ALL_TASK_BOXES.forEach(b=>buckets[b]="");let now=Date.now();if(!window.sp)window.sp={};let cAll=0,cAct=0,cDone=0,cErr=0,cBatchQ=0;files.forEach(d=>{let st=d.status||"";let isErr=st.startsWith("Error")||st.startsWith("Interrupted")||st.startsWith("Blocked")||st==="Stopped";let isDone=!isErr&&(st.startsWith("Completed")||st.startsWith("Ready"));let isAct=!isDone&&!isErr;cAll++;if(isAct)cAct++;else if(isDone)cDone++;else cErr++;if(st.startsWith("Queued (Batch"))cBatchQ++;if(window.taskFilter==="active"&&!isAct)return;if(window.taskFilter==="done"&&!isDone)return;if(window.taskFilter==="err"&&!isErr)return;let stx="",etaTxt="";let downMB=(d.down/1048576).toFixed(2);let totMB=d.total?(d.total/1048576).toFixed(2):"∞";if(d.down>0&&(d.total===0||d.down<d.total)){if(!window.sp[d.id])window.sp[d.id]={d:d.down,t:now,s:0};let dd=d.down-window.sp[d.id].d,dt=(now-window.sp[d.id].t)/1e3;if(dt>=1){window.sp[d.id].s=dd>0?dd/dt/1048576:0;window.sp[d.id].d=d.down;window.sp[d.id].t=now}if(window.sp[d.id].s>0){stx=" ⚡ "+window.sp[d.id].s.toFixed(1)+" MB/s";if(d.total>d.down){let eta=fmtEta((d.total-d.down)/(window.sp[d.id].s*1048576));if(eta)etaTxt=" · ⏱ "+eta}}}let th=d.active_threads>0?` <span style="color:#06b6d4">[${d.active_threads} Threads]</span>`:"";let m=d.total?Math.min(100,Math.round((d.down/d.total)*100))+"%":"Growing";let f=d.total?`<progress value="${d.down}" max="${d.total}"></progress>`:"";let u=encodeURIComponent(d.name);let y=window.location.origin+(d.vps_url||("/stream/"+esc(d.id)+"/"+u));let extBoxes="";if(d.drive_url){extBoxes+=`<div class="link-box" style="margin-top:6px"><span style="color:#10b981;font-size:11px;font-weight:700;padding:0 4px">☁️ GDrive:</span><input type="text" id="gd_${esc(d.id)}" value="${esc(d.drive_url)}" readonly onclick="this.select()"><button onclick="copyToBox('gd_${esc(d.id)}')">Copy GDrive</button>${d.drive_view_url?`<a href="${esc(d.drive_view_url)}" target="_blank" style="background:#059669;color:#fff;padding:7px 10px;border-radius:6px;text-decoration:none;font-size:12px;font-weight:700">👁 View</a>`:""}</div>`}if(d.mega_url){extBoxes+=`<div class="link-box" style="margin-top:6px"><span style="color:#ef4444;font-size:11px;font-weight:700;padding:0 4px">🟥 Mega.nz:</span><input type="text" id="mg_${esc(d.id)}" value="${esc(d.mega_url)}" readonly onclick="this.select()"><button onclick="copyToBox('mg_${esc(d.id)}')">Copy Mega</button>${String(d.mega_url).startsWith("http")?`<a href="${esc(d.mega_url)}" target="_blank" style="background:#dc2626;color:#fff;padding:7px 10px;border-radius:6px;text-decoration:none;font-size:12px;font-weight:700">Open ↗</a>`:""}</div>`}if(d.gofile_url){extBoxes+=`<div class="link-box" style="margin-top:6px"><span style="color:#ff7675;font-size:11px;font-weight:700;padding:0 4px">📂 Gofile:</span><input type="text" id="gf_${esc(d.id)}" value="${esc(d.gofile_url)}" readonly onclick="this.select()"><button onclick="copyToBox('gf_${esc(d.id)}')">Copy Gofile</button></div>`}let isPaused=st==="Paused";let isCanPause=!isDone&&!isErr&&!isPaused&&(d.type==="DISK"||d.type==="MULTI"||d.type==="LIVE"||d.type==="MEGA"||d.type==="MEGA_UPLOAD");let pauseBtn=isCanPause?`<button onclick="triggerAction('${esc(d.id)}','pause')" style="background:#f59e0b;color:#000">⏸ Pause</button>`:"";let resumeBtn=isPaused?`<button onclick="triggerAction('${esc(d.id)}','resume')" style="background:#10b981;color:#000">▶ Resume</button>`:"";let retryBtn=(isErr&&d.type!=="P2P"&&d.type!=="DISK_RELAY"&&d.type!=="FOLDER")?`<button onclick="triggerAction('${esc(d.id)}','retry')" style="background:var(--warn);color:#000">🔄 Retry</button>`:"";let dismissBtn=(isDone||isErr)?`<button onclick="triggerAction('${esc(d.id)}','dismiss')" style="background:#334155;color:#fff">Dismiss</button>`:"";let playBtn=(d.type==="LIVE"||st.startsWith("Completed")||st.startsWith("Ready"))?`<a href="/player?play=${encodeURIComponent('/stream/'+d.id+'/'+u+'?inline=1')}&title=${u}" target="_blank" style="text-decoration:none;background:#ef4444;color:#fff;padding:10px 14px;border-radius:8px;font-weight:700;font-size:13px">▶ Play</a>`:"";let stopLbl=(isDone||isErr)?"Delete File":"Abort";let card=`<div class="file-card"><div class="file-name">[${esc(d.type.toUpperCase())}] ${esc(d.name)}</div><div class="file-status">${esc(st)} - ${m} (${downMB} MB / ${totMB} MB)${stx}${etaTxt}${th}</div>${f}<div class="link-box"><span style="color:#00b3ff;font-size:11px;font-weight:700;padding:0 4px">⬇ VPS:</span><input type="text" id="l_${esc(d.id)}" value="${esc(y)}" readonly onclick="this.select()"><button onclick="copyToBox('l_${esc(d.id)}')">Copy VPS</button><button onclick="showQr('${esc(y)}','${esc(d.name)}')" style="background:#4f46e5;padding:7px 10px;font-size:12px">📱 QR</button></div>${extBoxes}<div class="btn-group">${playBtn}${pauseBtn}${resumeBtn}${retryBtn}${dismissBtn}<button class="btn-red" onclick="triggerAction('${esc(d.id)}','stop')">${stopLbl}</button></div></div>`;let boxId=TYPE_BOX_MAP[String(d.type||"").toUpperCase()]||"tasks_other";buckets[boxId]+=card});document.getElementById("cnt_all").innerText=cAll;document.getElementById("cnt_active").innerText=cAct;document.getElementById("cnt_done").innerText=cDone;document.getElementById("cnt_err").innerText=cErr;let bs=document.getElementById("batch_summary");if(bs)bs.innerText=cBatchQ>0?`⏳ ${cBatchQ} batch item(s) waiting in queue (cards display inside their target engine box).`:"";ALL_TASK_BOXES.forEach(b=>{let el=document.getElementById(b);if(el)el.innerHTML=buckets[b]});let ob=document.getElementById("other_box");if(ob)ob.style.display=buckets.tasks_other?"block":"none"}
+checkDriveStatus();checkMegaStatus();checkGofileStatus();loadDashPastes();loadGuards();loadShortlinks();loadDrops();loadFxPicker();loadMegaPicker();pollAria2();
 fetch("/api/get_archive_mount").then(e=>e.json()).then(e=>{if(e.mounted&&e.data){let t=e.data.type==="direct"?"direct_zip_contents":e.data.type==="swarm"?"swarm_zip_contents":e.data.type==="engine8"?"engine8_contents":(e.data.type==="drive"||e.data.type==="drive_folder")?"zip_contents":e.data.type==="gofile_folder"?"gofile_contents":"";if(t&&document.getElementById(t))renderArchiveBox(e.data,t)}});
 setInterval(checkDriveStatus,60000);setInterval(checkMegaStatus,60000);setInterval(checkGofileStatus,60000);setInterval(pollAria2,2500);
 setInterval(()=>{fetch("/api/data").then(e=>e.json()).then(e=>{document.getElementById("cpu").innerText=e.sys.cpu;document.getElementById("ram").innerText=e.sys.ram;document.getElementById("swap").innerText=e.sys.swap;document.getElementById("disk").innerText=e.sys.disk;document.getElementById("net").innerText=e.sys.net;let gb=document.getElementById("guard_badge");if(gb){if(e.sys.low_disk){gb.innerText=`🚨 LOW DISK (${e.sys.disk_free_gb} GB Free)`;gb.style.color="var(--danger)"}else if(e.sys.low_ram){gb.innerText=`⚠️ LOW RAM (${e.sys.ram_free_mb} MB Free)`;gb.style.color="var(--warn)"}else{gb.innerText=`🛡️ Space Guards: OK (${e.sys.disk_free_gb??'--'} GB Disk | ${e.sys.ram_free_mb??'--'} MB RAM Free)`;gb.style.color="var(--success)"}}window._lastFiles=e.files||[];renderAllTasks(window._lastFiles)})},1000)</script></body></html>"""
@@ -3010,6 +3177,27 @@ def drive_disconnect():
     except Exception as e:
         return jsonify({'error': str(e)})
 
+@app.route('/api/local_files')
+def api_local_files():
+    if not _is_dash_authed():
+        return jsonify({'error': 'Unauthorized'}), 403
+    items = []
+    try:
+        for rd, _, fns in os.walk(DL_DIR):
+            if '/.pastes' in rd.replace('\\', '/'):
+                continue
+            for fn in sorted(fns):
+                if fn.startswith('.engine_db.json') or fn.endswith('.chunks.json') or fn in _HIDDEN_SYS_FILES:
+                    continue
+                fp = os.path.join(rd, fn)
+                if os.path.isfile(fp):
+                    rel = os.path.relpath(fp, DL_DIR).replace('\\', '/')
+                    items.append({'rel': rel, 'name': fn, 'size': os.path.getsize(fp)})
+    except Exception:
+        pass
+    items.sort(key=lambda x: x['name'].lower())
+    return jsonify({'items': items[:200]})
+
 @app.route('/api/mega/status')
 def mega_status():
     c = _load_mega_creds()
@@ -3049,7 +3237,7 @@ def mega_connect():
                     sess_tok = ''
                     try:
                         rs = subprocess.run(['mega-session'], capture_output=True, text=True, timeout=10)
-                        ms = re.search(r'session\s+is:\s*(\S+)', rs.stdout or '', re.I)
+                        ms = re.search(r'(?:session\s*(?:is)?:?\s*)?([A-Za-z0-9_-]{24,})', rs.stdout or '', re.I)
                         if ms:
                             sess_tok = ms.group(1).strip()
                     except Exception:
@@ -3089,6 +3277,50 @@ def mega_connect():
                 except Exception: pass
     _audit_log('MEGA_CONNECT', email)
     return jsonify({'success': True})
+
+@app.route('/api/mega/upload_file', methods=['POST'])
+def api_mega_upload_file():
+    if not _is_dash_authed():
+        return jsonify({'error': 'Unauthorized'}), 403
+    if not _load_mega_creds():
+        return jsonify({'error': 'Connect Mega.nz account first in Engine 7'}), 400
+    fobj = request.files.get('file')
+    if not fobj or not fobj.filename:
+        return jsonify({'error': 'File required'}), 400
+    gs = get_guard_state()
+    if gs['low_disk']:
+        return jsonify({'error': f"Low Disk Space Guard active ({gs['disk_free_gb']} GB free)"}), 507
+    sn = _sanitize_filename(fobj.filename, f"upload_{uuid.uuid4().hex[:6]}.bin")
+    fid = str(uuid.uuid4())[:8]
+    fp = os.path.join(DL_DIR, f"{fid}_{sn}")
+    fobj.save(fp)
+    sz = os.path.getsize(fp) if os.path.exists(fp) else 0
+    with db_lock:
+        db[fid] = {'id': fid, 'url': sn, 'name': sn, 'path': fp, 'down': sz, 'total': sz, 'status': 'Uploading to Mega.nz...', 'start': time.time(), 'type': 'mega_upload'}
+    save_db()
+    def _up():
+        last_ui = [0.0]
+        def _up_prog(sent, tot):
+            now_t = time.time()
+            if now_t - last_ui[0] >= 0.8 or sent >= tot:
+                last_ui[0] = now_t
+                pct = int(sent * 100 / max(1, tot))
+                with db_lock:
+                    if fid in db:
+                        db[fid]['status'] = f"Uploading to Mega ({pct}%)"
+        ok, res = _mega_upload_local(fp, progress_cb=_up_prog)
+        with db_lock:
+            if fid in db:
+                if ok:
+                    db[fid]['mega_url'] = res.get('url', '')
+                    db[fid]['status'] = 'Completed'
+                    _log_event(f"Engine 7 Direct Mega Upload OK [{fid}]: {db[fid]['mega_url']}")
+                else:
+                    db[fid]['status'] = f"Error: Mega ({str(res)[:80]})"
+                    _log_event(f"Engine 7 Direct Mega Upload failed [{fid}]: {res}")
+        save_db()
+    threading.Thread(target=_up, daemon=True).start()
+    return jsonify({'success': True, 'fid': fid, 'message': f'Uploading {sn} to Mega.nz...'})
 
 @app.route('/api/mega/disconnect', methods=['POST'])
 def mega_disconnect():
@@ -3362,6 +3594,7 @@ def _proxy_upstream_stream(url, fname, fid, session_obj, extra_headers=None, coo
                         'Content-Range': f'bytes {rm.group(1)}-{rm.group(2)}/{total_guess}',
                         'Content-Length': str(len(cached)),
                         'Accept-Ranges': 'bytes',
+                        'Cache-Control': 'private, no-transform',
                         'Content-Type': (mimetypes.guess_type(fname)[0] or 'video/mp4') if is_in else 'application/octet-stream',
                         'Content-Disposition': f"{'inline' if is_in else 'attachment'}; filename=\"{urllib.parse.quote(fname)}\""
                     }
@@ -3389,6 +3622,8 @@ def _proxy_upstream_stream(url, fname, fid, session_obj, extra_headers=None, coo
             if k.lower() in ['content-length', 'content-range', 'accept-ranges']:
                 resp.headers[k] = v
     is_inline = request.args.get('inline') == '1'
+    resp.headers.setdefault('Accept-Ranges', 'bytes')
+    resp.headers['Cache-Control'] = 'private, no-transform'
     resp.headers['Content-Type'] = (mimetypes.guess_type(fname)[0] or 'video/mp4') if is_inline else 'application/octet-stream'
     resp.headers['X-Accel-Buffering'] = 'no'
     disp_mode = 'inline' if is_inline else 'attachment'
@@ -3558,6 +3793,73 @@ def p2p_up(fid, idx):
             save_db()
     return "OK"
 
+def _serve_local_file(abs_p, dl_name, disp_mode='attachment', mime_type=None, extra_hdrs=None):
+    rel_norm = os.path.relpath(abs_p, DL_DIR).replace('\\', '/')
+    mt = mime_type or mimetypes.guess_type(abs_p)[0] or ('video/x-matroska' if abs_p.lower().endswith('.mkv') else 'application/octet-stream')
+    cd = f'{disp_mode}; filename="{urllib.parse.quote(dl_name)}"'
+    if request.headers.get('X-Real-IP') or request.headers.get('X-Forwarded-For'):
+        resp = Response(status=200)
+        resp.headers['X-Accel-Redirect'] = f'/downloads_internal/{urllib.parse.quote(rel_norm)}'
+        resp.headers['Content-Type'] = mt
+        resp.headers['Content-Disposition'] = cd
+        resp.headers['Accept-Ranges'] = 'bytes'
+        resp.headers['Cache-Control'] = 'private, no-transform'
+        if extra_hdrs:
+            for k, v in extra_hdrs.items():
+                resp.headers[k] = v
+        return resp
+    sz = os.path.getsize(abs_p)
+    rh = request.headers.get('Range', '')
+    sb, eb = 0, max(0, sz - 1)
+    status_code = 200
+    if rh and sz > 0:
+        m = re.match(r'^bytes=(\d*)-(\d*)$', rh.strip())
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1) and m.group(2):
+                sb, eb = int(m.group(1)), min(sz - 1, int(m.group(2)))
+            elif m.group(1):
+                sb, eb = int(m.group(1)), sz - 1
+            else:
+                sb, eb = max(0, sz - int(m.group(2))), sz - 1
+            if sb >= sz or sb > eb:
+                return Response(status=416, headers={'Content-Range': f'bytes */{sz}', 'Accept-Ranges': 'bytes'})
+            status_code = 206
+    clen = max(0, eb - sb + 1) if sz > 0 else 0
+    hdrs = {
+        'Content-Type': mt,
+        'Content-Disposition': cd,
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'private, no-transform',
+        'Content-Length': str(clen),
+        'X-Accel-Buffering': 'no'
+    }
+    if status_code == 206:
+        hdrs['Content-Range'] = f'bytes {sb}-{eb}/{sz}'
+    if extra_hdrs:
+        hdrs.update(extra_hdrs)
+    if request.method == 'HEAD' or clen == 0:
+        return Response(status=status_code, headers=hdrs)
+    def gen():
+        with open(abs_p, 'rb') as f:
+            f.seek(sb)
+            rem = clen
+            while rem > 0:
+                ck = f.read(min(STREAM_CHUNK_SIZE, rem))
+                if not ck:
+                    break
+                yield ck
+                rem -= len(ck)
+    return Response(gen(), status=status_code, headers=hdrs)
+
+def _task_vps_url(fid, v):
+    fp = str(v.get('path', '') or '')
+    st = str(v.get('status', '') or '')
+    nm = str(v.get('name', f'file_{fid}'))
+    if fp and os.path.isfile(fp) and os.path.commonpath([DL_DIR, os.path.normpath(fp)]) == DL_DIR and st.startswith(('Completed', 'Ready')):
+        rel = os.path.relpath(fp, DL_DIR).replace('\\', '/')
+        return f"/files/{urllib.parse.quote(rel)}?sig={_file_sig(rel)}"
+    return f"/stream/{fid}/{urllib.parse.quote(nm)}"
+
 @app.route('/api/data')
 def api_data():
     with db_lock:
@@ -3569,7 +3871,12 @@ def api_data():
                 'down': int(v.get('down', 0)),
                 'total': int(v.get('total', 0)),
                 'type': str(v.get('type', 'disk')).upper(),
-                'active_threads': int(v.get('active_threads', 0))
+                'active_threads': int(v.get('active_threads', 0)),
+                'drive_url': str(v.get('drive_url', '') or ''),
+                'drive_view_url': str(v.get('drive_view_url', '') or ''),
+                'mega_url': str(v.get('mega_url', '') or ''),
+                'gofile_url': str(v.get('gofile_url', '') or ''),
+                'vps_url': _task_vps_url(str(k), v)
             }
             for k, v in db.items()
         ]
@@ -3649,7 +3956,7 @@ def unified_stream(fid, fname):
     elif ftype == 'swarm':
         ts = fobj.get('total') or 0
         sb, eb = get_range_bounds(ts)
-        hdrs = {'Content-Type': mt, 'Accept-Ranges': 'bytes', 'Content-Disposition': f'attachment; filename="{urllib.parse.quote(fname)}"', 'X-Accel-Buffering': 'no'}
+        hdrs = {'Content-Type': mt, 'Accept-Ranges': 'bytes', 'Cache-Control': 'private, no-transform', 'Content-Disposition': f'attachment; filename="{urllib.parse.quote(fname)}"', 'X-Accel-Buffering': 'no'}
         if ts:
             hdrs.update({'Content-Length': str(eb - sb + 1), 'Content-Range': f'bytes {sb}-{eb}/{ts}'})
         if request.method == 'HEAD':
@@ -3686,6 +3993,8 @@ def unified_stream(fid, fname):
                 if k.lower() in ['content-length', 'content-range', 'accept-ranges']:
                     resp.headers[k] = v
             r.close()
+            resp.headers.setdefault('Accept-Ranges', 'bytes')
+            resp.headers['Cache-Control'] = 'private, no-transform'
             resp.headers['Content-Type'], resp.headers['X-Accel-Buffering'] = mt, 'no'
             resp.headers['Content-Disposition'] = f'attachment; filename="{urllib.parse.quote(fname)}"'
             return resp
@@ -3703,6 +4012,8 @@ def unified_stream(fid, fname):
         for k, v in r.headers.items():
             if k.lower() in ['content-length', 'content-range', 'accept-ranges']:
                 resp.headers[k] = v
+        resp.headers.setdefault('Accept-Ranges', 'bytes')
+        resp.headers['Cache-Control'] = 'private, no-transform'
         resp.headers['Content-Type'], resp.headers['X-Accel-Buffering'] = mt, 'no'
         resp.headers['Content-Disposition'] = f'attachment; filename="{urllib.parse.quote(fname)}"'
         return resp
@@ -3715,14 +4026,9 @@ def unified_stream(fid, fname):
         mime_out = (mimetypes.guess_type(fname)[0] or ('video/x-matroska' if fname.lower().endswith('.mkv') else 'video/mp4')) if is_inline else mt
         disp_out = f'inline; filename="{urllib.parse.quote(fname)}"' if is_inline else f'attachment; filename="{urllib.parse.quote(fname)}"'
         sb, eb = get_range_bounds(ts)
-        if fobj.get('status') == 'Completed' and os.path.exists(fp):
-            rel = os.path.relpath(fp, DL_DIR).replace('\\', '/')
-            resp = Response(status=200)
-            resp.headers['X-Accel-Redirect'] = f'/downloads_internal/{urllib.parse.quote(rel)}'
-            resp.headers['Content-Type'] = mime_out
-            resp.headers['Content-Disposition'] = disp_out
-            return resp
-        hdrs = {'Content-Type': mime_out, 'Accept-Ranges': 'bytes', 'Content-Disposition': disp_out, 'X-Accel-Buffering': 'no'}
+        if fobj.get('status') == 'Completed' and os.path.isfile(fp):
+            return _serve_local_file(fp, fname, disp_mode=('inline' if is_inline else 'attachment'), mime_type=mime_out)
+        hdrs = {'Content-Type': mime_out, 'Accept-Ranges': 'bytes', 'Cache-Control': 'private, no-transform', 'Content-Disposition': disp_out, 'X-Accel-Buffering': 'no'}
         if ts:
             hdrs.update({'Content-Length': str(eb - sb + 1), 'Content-Range': f'bytes {sb}-{eb}/{ts}'})
         if request.method == 'HEAD':
@@ -4134,7 +4440,8 @@ def worker_core(fid, mode):
                         raise e
             with db_lock:
                 if fid in db and db[fid].get('status') not in ('Stopped', 'Paused'):
-                    db[fid]['status'] = 'Completed'
+                    if not db[fid].get('_defer_complete'):
+                        db[fid]['status'] = 'Completed'
             _post_complete_mirror(fid)
             return
 
@@ -4334,7 +4641,9 @@ def worker_core(fid, mode):
                 elif pc:
                     db[fid]['active_threads'], db[fid]['status'] = 0, 'Error: Incomplete'
                 else:
-                    db[fid]['active_threads'], db[fid]['down'], db[fid]['status'] = 0, tot, 'Completed'
+                    db[fid]['active_threads'], db[fid]['down'] = 0, tot
+                    if not db[fid].get('_defer_complete'):
+                        db[fid]['status'] = 'Completed'
                     run_cleanup(chunks_meta)
             _post_complete_mirror(fid)
             return
@@ -4414,7 +4723,8 @@ def engine3_worker(fid):
                 r.close()
             with db_lock:
                 if fid in db and db[fid].get('status') not in ('Stopped', 'Paused'):
-                    db[fid]['status'] = 'Completed'
+                    if not db[fid].get('_defer_complete'):
+                        db[fid]['status'] = 'Completed'
             _post_complete_mirror(fid)
             return
         r.close()
@@ -4424,7 +4734,7 @@ def engine3_worker(fid):
                 st_now = db[fid].get('status', '')
                 if st_now in ('Paused', 'Stopped'):
                     return
-                if not st_now.startswith('Completed'):
+                if not db[fid].get('_defer_complete') and not st_now.startswith('Completed'):
                     raise Exception("Buffer Download Failed.")
     except Exception as e:
         with db_lock:
@@ -4509,6 +4819,28 @@ def drive_worker(fid, swarm=False):
                     time.sleep(2)
             return False, None
 
+        def _drive_finalize_task(fi_id):
+            if not fi_id:
+                raise Exception("Missing file ID from Google Drive")
+            try:
+                drive_api_session.post(
+                    f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(fi_id)}/permissions?supportsAllDrives=true",
+                    headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
+                    json={'role': 'reader', 'type': 'anyone'}, timeout=15
+                )
+            except Exception:
+                pass
+            gd_direct = f"https://drive.google.com/uc?id={fi_id}&export=download"
+            gd_view = f"https://drive.google.com/file/d/{fi_id}/view"
+            with db_lock:
+                if fid in db:
+                    db[fid]['status'] = 'Completed'
+                    db[fid]['type'] = 'drive_direct'
+                    db[fid]['file_id'] = fi_id
+                    db[fid]['drive_url'] = gd_direct
+                    db[fid]['drive_view_url'] = gd_view
+            _record_analytics('upload', 'drive', tot, nm)
+
         if not swarm or not sr or tot == 0:
             cz, sb, fi, buf = 16777216, 0, None, bytearray()
             register_download_conn(fid, r)
@@ -4538,19 +4870,19 @@ def drive_worker(fid, swarm=False):
             finally:
                 unregister_download_conn(fid, r)
                 r.close()
-            with db_lock:
-                if fid in db:
-                    db[fid]['status'], db[fid]['type'], db[fid]['file_id'] = 'Completed', 'drive_direct', fi
+            _drive_finalize_task(fi)
             return
 
         r.close()
         with db_lock:
             if fid in db:
                 db[fid]['status'] = 'Swarming to Buffer Disk...'
+                db[fid]['_defer_complete'] = True
         worker_core(fid, 'multi')
         with db_lock:
-            if fid not in db or db[fid].get('status') != 'Completed':
+            if fid not in db or db[fid].get('status') in ('Stopped', 'Paused') or db[fid].get('status', '').startswith('Error'):
                 raise Exception("Buffer Download Failed.")
+            db[fid]['_defer_complete'] = False
             db[fid]['status'], db[fid]['down'] = 'Piping Buffer to Drive...', 0
             buf_path = db[fid]['path']
         with open(buf_path, 'rb') as f:
@@ -4569,9 +4901,7 @@ def drive_worker(fid, swarm=False):
                 with db_lock:
                     if fid in db:
                         db[fid]['down'] = sb
-        with db_lock:
-            if fid in db:
-                db[fid]['status'], db[fid]['type'], db[fid]['file_id'] = 'Completed', 'drive_direct', fi
+        _drive_finalize_task(fi)
     except Exception as e:
         with db_lock:
             if fid in db:
@@ -4583,7 +4913,7 @@ def drive_worker(fid, swarm=False):
 
 def _post_complete_mirror(fid):
     with db_lock:
-        if fid not in db or db[fid].get('status') != 'Completed':
+        if fid not in db or db[fid].get('_defer_complete') or db[fid].get('status') != 'Completed':
             return
         v = dict(db[fid])
     fp = v.get('path', '')
@@ -4631,9 +4961,21 @@ def _post_complete_mirror(fid):
                     if not ok:
                         raise Exception("Drive mirror chunk failed")
                     sb += len(cd)
+            try:
+                if fi:
+                    drive_api_session.post(
+                        f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(fi)}/permissions?supportsAllDrives=true",
+                        headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
+                        json={'role': 'reader', 'type': 'anyone'}, timeout=15
+                    )
+            except Exception:
+                pass
             with db_lock:
                 if fid in db:
                     db[fid]['file_id'] = fi
+                    if fi:
+                        db[fid]['drive_url'] = f"https://drive.google.com/uc?id={fi}&export=download"
+                        db[fid]['drive_view_url'] = f"https://drive.google.com/file/d/{fi}/view"
                     if v.get('delete_after_mirror') and fi:
                         db[fid]['type'] = 'drive_direct'
                         db[fid]['status'] = 'Completed (On Drive)'
@@ -4658,7 +5000,9 @@ def _post_complete_mirror(fid):
                         _tg_api(tok, 'sendDocument', payload={'chat_id': cid, 'caption': f"✅ {nm} ({sz_mb:.1f} MB)"}, files={'document': (nm, fh)}, timeout=180)
                 else:
                     base = _get_public_base(c)
-                    _tg_send_alert(f"📦 {nm} ({sz_mb:.1f} MB > {max_mb:.0f} MB)\nStream/DL: {base}/stream/{fid}/{urllib.parse.quote(nm)}")
+                    rel = os.path.relpath(fp, DL_DIR).replace('\\', '/')
+                    sig_url = f"{base}/files/{urllib.parse.quote(rel)}?sig={_file_sig(rel)}" if os.path.commonpath([DL_DIR, os.path.normpath(fp)]) == DL_DIR else f"{base}/stream/{fid}/{urllib.parse.quote(nm)}"
+                    _tg_send_alert(f"📦 {nm} ({sz_mb:.1f} MB > {max_mb:.0f} MB)\nVPS Link (Resume Ready): {sig_url}")
         except Exception as e:
             _log_event(f"Telegram mirror failed for {fid}: {e}")
     save_db()
@@ -4674,6 +5018,8 @@ def _start_worker_thread(fid, t):
         threading.Thread(target=live_stream_worker, args=(fid,), daemon=True).start()
     elif t == 'mega':
         threading.Thread(target=mega_worker, args=(fid,), daemon=True).start()
+    elif t == 'mega_upload':
+        threading.Thread(target=mega_upload_worker, args=(fid,), daemon=True).start()
     else:
         threading.Thread(target=worker_core, args=(fid, t), daemon=True).start()
 
@@ -4728,7 +5074,7 @@ def add():
     safe_ok, safe_err = _is_safe_public_url(u, allow_stream_schemes=(t == 'live'))
     if not safe_ok:
         return f"Blocked unsafe URL: {safe_err}", 400
-    if t in ('disk', 'multi', 'live', 'drive_swarm', 'mega'):
+    if t in ('disk', 'multi', 'live', 'drive_swarm', 'mega', 'mega_upload'):
         gs = get_guard_state()
         if gs['low_disk']:
             return f"Disk Space Guard Active ({gs['disk_free_gb']} GB < {gs['guards']['min_disk_gb']} GB)", 507
@@ -4768,9 +5114,9 @@ def batch_add():
     if not urls:
         return jsonify({'success': False, 'error': 'No valid URLs supplied.'}), 400
     t = d.get('type', 'multi')
-    if t not in ('disk', 'ram', 'multi', 'swarm', 'drive', 'drive_swarm', 'live', 'mega'):
+    if t not in ('disk', 'ram', 'multi', 'swarm', 'drive', 'drive_swarm', 'live', 'mega', 'mega_upload'):
         return jsonify({'success': False, 'error': 'Unsupported batch engine type.'}), 400
-    if t in ('disk', 'multi', 'live', 'drive_swarm', 'mega'):
+    if t in ('disk', 'multi', 'live', 'drive_swarm', 'mega', 'mega_upload'):
         gs = get_guard_state()
         if gs['low_disk']:
             return jsonify({'success': False, 'error': f"Disk Guard active ({gs['disk_free_gb']} GB free < {gs['guards']['min_disk_gb']} GB)."}), 507
@@ -4940,7 +5286,7 @@ def action(fid, act):
                                 try: os.killpg(os.getpgid(pr.pid), signal.SIGSTOP)
                                 except Exception: pass
                     db[fid]['status'] = 'Paused'
-                elif ft in ('disk', 'multi') or st == 'Queued (Batch)':
+                elif ft in ('disk', 'multi', 'mega_upload') or st == 'Queued (Batch)':
                     db[fid]['status'] = 'Paused'
                     db[fid]['active_threads'] = 0
                     if fid in active_downloads:
@@ -4968,12 +5314,12 @@ def action(fid, act):
                     else:
                         db[fid]['status'] = 'Resuming Live...'
                         retry_type = ft
-                elif ft in ('disk', 'multi'):
+                elif ft in ('disk', 'multi', 'mega_upload'):
                     db[fid]['status'] = 'Resuming...'
                     retry_type = ft
         elif act == 'retry':
             ft = db[fid].get('type', 'disk')
-            if ft in ('disk', 'multi', 'ram', 'swarm', 'drive', 'drive_swarm', 'drive_direct', 'live', 'mega'):
+            if ft in ('disk', 'multi', 'ram', 'swarm', 'drive', 'drive_swarm', 'drive_direct', 'live', 'mega', 'mega_upload'):
                 _stop_live_proc(fid)
                 fp = db[fid].get('path', '')
                 if ft != 'disk':
@@ -5379,8 +5725,8 @@ def _extract_archive_safe(abs_path):
         raise ValueError("Unsupported archive format")
     return out_dir
 
-@app.route('/files/')
-@app.route('/files/<path:req_path>')
+@app.route('/files/', methods=['GET', 'HEAD'])
+@app.route('/files/<path:req_path>', methods=['GET', 'HEAD'])
 def list_files(req_path=''):
     abs_path = os.path.normpath(os.path.join(DL_DIR, req_path))
     if os.path.commonpath([DL_DIR, abs_path]) != DL_DIR:
@@ -5580,16 +5926,12 @@ def list_files(req_path=''):
         return Response(''.join(parts), mimetype='text/html')
 
     is_inline = request.args.get('inline') == '1'
-    resp = Response(status=200)
-    resp.headers['X-Accel-Redirect'] = f'/downloads_internal/{urllib.parse.quote(rel_norm)}'
     ext_l = abs_path.lower()
     if is_inline and ext_l.endswith(('.txt', '.log', '.md', '.conf', '.sh', '.py', '.yml', '.yaml', '.json', '.csv')):
-        resp.headers['Content-Type'] = 'text/plain; charset=utf-8'
+        mt_f = 'text/plain; charset=utf-8'
     else:
-        resp.headers['Content-Type'] = mimetypes.guess_type(abs_path)[0] or ('video/x-matroska' if ext_l.endswith('.mkv') else 'application/octet-stream')
-    disp_mode = 'inline' if is_inline else 'attachment'
-    resp.headers['Content-Disposition'] = f'{disp_mode}; filename="{urllib.parse.quote(os.path.basename(abs_path))}"'
-    return resp
+        mt_f = mimetypes.guess_type(abs_path)[0] or ('video/x-matroska' if ext_l.endswith('.mkv') else 'application/octet-stream')
+    return _serve_local_file(abs_path, os.path.basename(abs_path), disp_mode=('inline' if is_inline else 'attachment'), mime_type=mt_f)
 
 @app.route('/files/upload', methods=['POST'])
 def files_upload():
@@ -5775,14 +6117,23 @@ def files_action_mega():
     if os.path.commonpath([DL_DIR, fp]) != DL_DIR or not os.path.isfile(fp):
         return jsonify({'error': 'File not found'}), 404
     if not _load_mega_creds():
-        return jsonify({'error': 'Connect Mega email/password first in Engine 6'}), 400
+        return jsonify({'error': 'Connect Mega email/password first in Engine 7'}), 400
     fid = str(uuid.uuid4())[:8]
     nm = os.path.basename(fp)
     sz = os.path.getsize(fp)
     with db_lock:
-        db[fid] = {'id': fid, 'url': rel, 'name': nm, 'path': fp, 'down': 0, 'total': sz, 'status': 'Uploading to Mega...', 'start': time.time(), 'type': 'mega'}
+        db[fid] = {'id': fid, 'url': rel, 'name': nm, 'path': fp, 'down': sz, 'total': sz, 'status': 'Uploading to Mega...', 'start': time.time(), 'type': 'mega_upload'}
     def _up():
-        ok, res = _mega_upload_local(fp)
+        last_ui = [0.0]
+        def _up_prog(sent, tot):
+            now_t = time.time()
+            if now_t - last_ui[0] >= 0.8 or sent >= tot:
+                last_ui[0] = now_t
+                pct = int(sent * 100 / max(1, tot))
+                with db_lock:
+                    if fid in db:
+                        db[fid]['status'] = f"Uploading to Mega ({pct}%)"
+        ok, res = _mega_upload_local(fp, progress_cb=_up_prog)
         with db_lock:
             if fid in db:
                 if ok:
@@ -5791,7 +6142,8 @@ def files_action_mega():
                     db[fid]['status'] = 'Completed'
                     _log_event(f"Mega Upload OK [{fid}]: {res.get('url', '')}")
                 else:
-                    db[fid]['status'] = f"Error: Mega ({str(res)[:35]})"
+                    db[fid]['status'] = f"Error: Mega ({str(res)[:80]})"
+                    _log_event(f"Mega Upload Failed [{fid}]: {res}")
         save_db()
     threading.Thread(target=_up, daemon=True).start()
     return jsonify({'success': True, 'fid': fid, 'message': f'Uploading {nm} to Mega...'})
@@ -7917,8 +8269,8 @@ def _tg_mt_download_file(tid, api_id, api_hash, bot_token, chat_id, msg_id, tmp_
     fut.result(timeout=43200)
     os.replace(tmp_path, out_path)
 
-@app.route('/tg_dl/<tid>')
-@app.route('/tg_dl/<tid>/<path:fname>')
+@app.route('/tg_dl/<tid>', methods=['GET', 'HEAD'])
+@app.route('/tg_dl/<tid>/<path:fname>', methods=['GET', 'HEAD'])
 def serve_tg_dl(tid, fname=''):
     tid = re.sub(r'[^a-zA-Z0-9_-]', '', tid)
     links = _tg_links_load()
@@ -7946,16 +8298,10 @@ def serve_tg_dl(tid, fname=''):
     abs_p = os.path.normpath(str(rec.get('path', '')))
     if os.path.commonpath([DL_DIR, abs_p]) != DL_DIR or not os.path.isfile(abs_p):
         return Response("<h3>404 — File missing on VPS disk.</h3>", status=404, mimetype='text/html')
-    rel_norm = os.path.relpath(abs_p, DL_DIR).replace('\\', '/')
     is_inline = request.args.get('inline') == '1'
-    resp = Response(status=200)
-    resp.headers['X-Accel-Redirect'] = f'/downloads_internal/{urllib.parse.quote(rel_norm)}'
-    resp.headers['Content-Type'] = mimetypes.guess_type(abs_p)[0] or ('video/x-matroska' if abs_p.lower().endswith('.mkv') else 'application/octet-stream')
-    disp_mode = 'inline' if is_inline else 'attachment'
+    mt_t = mimetypes.guess_type(abs_p)[0] or ('video/x-matroska' if abs_p.lower().endswith('.mkv') else 'application/octet-stream')
     dl_name = rec.get('name') or os.path.basename(abs_p)
-    resp.headers['Content-Disposition'] = f'{disp_mode}; filename="{urllib.parse.quote(dl_name)}"'
-    resp.headers['X-Expires-In'] = _tg_fmt_remaining(exp)
-    return resp
+    return _serve_local_file(abs_p, dl_name, disp_mode=('inline' if is_inline else 'attachment'), mime_type=mt_t, extra_hdrs={'X-Expires-In': _tg_fmt_remaining(exp)})
 
 def _tg_load_conf():
     default = {
@@ -8086,7 +8432,10 @@ def _tg_sync_menu(tok):
             {'command': 'rm', 'description': 'Delete a file in /downloads'},
             {'command': 'e1', 'description': '1: Engine 1 Remote Upload (Single)'},
             {'command': 'e3', 'description': '3: Engine 3 Remote Upload (Multi)'},
-            {'command': 'mega', 'description': 'Download Mega.nz link'},
+            {'command': 'e5', 'description': '5: Google Drive Direct (GDrive + VPS)'},
+            {'command': 'e6', 'description': '6: Google Drive Swarm (GDrive + VPS)'},
+            {'command': 'e7', 'description': '7: Mega.nz Upload (Mega + VPS links)'},
+            {'command': 'mega', 'description': '7: Upload URL/file to Mega.nz or DL link'},
             {'command': 'cancel', 'description': 'Cancel all running tasks & partial files'},
             {'command': 'dl', 'description': 'Get file in chat (<=45MB) or direct link'},
             {'command': 'help', 'description': 'Show all commands & usage'},
@@ -8597,10 +8946,20 @@ def _tg_live_progress_loop(token, chat_id, msg_id, tid, is_aria2=False):
                             extra_ext = f"\n📦 Auto-Extracted -> {base}/files/{urllib.parse.quote(ro)}"
                         except Exception as ex:
                             extra_ext = f"\n⚠️ Auto-Extract error: {str(ex)[:60]}"
+                    cloud_lines = ''
+                    if row.get('drive_url'):
+                        cloud_lines += f"☁️ Direct GDrive Link:\n{row['drive_url']}\n"
+                        if row.get('drive_view_url'):
+                            cloud_lines += f"👁 GDrive View: {row['drive_view_url']}\n"
+                    if row.get('mega_url'):
+                        cloud_lines += f"🟥 Mega.nz Link:\n{row['mega_url']}\n"
+                    elif eng == 'MEGA' and str(row.get('url', '')).startswith('http'):
+                        cloud_lines += f"🟥 Source Mega.nz:\n{row['url']}\n"
                     txt = (
                         f"✅ [{eng}] Completed! (ID: {tid})\n"
                         f"📄 {name} ({fmt_bytes(tot or done)})\n"
-                        f"⬇ Cloudflare Link: {dl_url}\n"
+                        f"{cloud_lines}"
+                        f"⬇ VPS Link (Resume Ready):\n{dl_url}\n"
                         f"🎬 JS Player: {base}/player{extra_ext}\n"
                         f"💡 Use buttons below to mirror/extract/send or /dl {tid}"
                     )
@@ -8631,7 +8990,7 @@ def _tg_live_progress_loop(token, chat_id, msg_id, tid, is_aria2=False):
                     f"📦 {fmt_bytes(done)} / {fmt_bytes(tot) if tot else '?'} | ⚡ {smooth_bps / 1048576:.2f} MB/s | ⏱ {eta}\n"
                     f"🔗 Preview/Stream: {stream_url}"
                 )
-                cur_kb = _tg_active_kb(tid, paused=(st == 'Paused'), is_aria2=False) if eng in ('DISK', 'MULTI', 'LIVE', 'MEGA') else None
+                cur_kb = _tg_active_kb(tid, paused=(st == 'Paused'), is_aria2=False) if eng in ('DISK', 'MULTI', 'LIVE', 'MEGA', 'MEGA_UPLOAD') else None
             if txt != last_txt:
                 pl_ed = {'chat_id': chat_id, 'message_id': msg_id, 'text': txt, 'disable_web_page_preview': True}
                 if cur_kb:
@@ -8687,6 +9046,13 @@ def _tg_launch_engine(token, chat_id, url, eng, edit_msg_id=None):
                 _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': err})
         return
 
+    if eng == 'mega_upload' and not _load_mega_creds():
+        err_m = '⚠️ Connect your Mega.nz account first in Engine 7 on the Dashboard!'
+        if edit_msg_id:
+            _tg_api(token, 'editMessageText', {'chat_id': chat_id, 'message_id': edit_msg_id, 'text': err_m})
+        else:
+            _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': err_m})
+        return
     safe_ok, safe_err = _is_safe_public_url(url, allow_stream_schemes=(eng == 'live'))
     if not safe_ok:
         txt = f"🚫 Blocked unsafe URL: {safe_err}"
@@ -8695,7 +9061,7 @@ def _tg_launch_engine(token, chat_id, url, eng, edit_msg_id=None):
         else:
             _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': txt})
         return
-    if eng in ('disk', 'multi', 'live', 'drive_swarm', 'mega'):
+    if eng in ('disk', 'multi', 'live', 'drive_swarm', 'mega', 'mega_upload'):
         gs = get_guard_state()
         if gs['low_disk']:
             txt = f"⚠️ Blocked by Low Disk Guard ({gs['disk_free_gb']} GB free)"
@@ -8739,13 +9105,13 @@ def _tg_prompt_engine_picker(token, chat_id, url):
     kb = {'inline_keyboard': [
         [{'text': '1️⃣ E1 Disk Single', 'callback_data': f'tg_pick:{pid}:disk'}, {'text': '2️⃣ E2 Proxy Single', 'callback_data': f'tg_pick:{pid}:ram'}],
         [{'text': '3️⃣ E3 Disk Multi', 'callback_data': f'tg_pick:{pid}:multi'}, {'text': '4️⃣ E4 Proxy Multi', 'callback_data': f'tg_pick:{pid}:swarm'}],
-        [{'text': '5️⃣ E6 GDrive Direct', 'callback_data': f'tg_pick:{pid}:drive'}, {'text': '6️⃣ E6 Drive Swarm', 'callback_data': f'tg_pick:{pid}:drive_swarm'}],
-        [{'text': '7️⃣ E10 Live MKV', 'callback_data': f'tg_pick:{pid}:live'}, {'text': '8️⃣ E14 Aria2 16-Thr', 'callback_data': f'tg_pick:{pid}:aria2'}],
-        [{'text': '🟥 Mega.nz Download', 'callback_data': f'tg_pick:{pid}:mega'}, {'text': '❌ Cancel Prompt', 'callback_data': f'tg_pick:{pid}:cancel'}]
+        [{'text': '5️⃣ GDrive Direct', 'callback_data': f'tg_pick:{pid}:drive'}, {'text': '6️⃣ GDrive Swarm', 'callback_data': f'tg_pick:{pid}:drive_swarm'}],
+        [{'text': '7️⃣ Mega.nz Upload', 'callback_data': f'tg_pick:{pid}:mega_upload'}, {'text': '8️⃣ E14 Aria2 16-Thr', 'callback_data': f'tg_pick:{pid}:aria2'}],
+        [{'text': '❌ Cancel Prompt', 'callback_data': f'tg_pick:{pid}:cancel'}]
     ]}
     if re.search(r'mega\.(?:nz|co\.nz)/', url, re.I):
         kb = {'inline_keyboard': [
-            [{'text': '🟥 Download with Mega Engine (megadl)', 'callback_data': f'tg_pick:{pid}:mega'}],
+            [{'text': '7️⃣ Download from Mega.nz (Mega + VPS Link)', 'callback_data': f'tg_pick:{pid}:mega'}],
             [{'text': '❌ Cancel Prompt', 'callback_data': f'tg_pick:{pid}:cancel'}]
         ]}
     if url.startswith('magnet:'):
@@ -8759,7 +9125,7 @@ def _tg_prompt_engine_picker(token, chat_id, url):
             f"🔗 Link received:\n{url[:240]}\n\n"
             f"Tap a button or reply 1–8:\n"
             f"1=E1 Disk | 2=E2 Proxy | 3=E3 Multi | 4=E4 Swarm\n"
-            f"5=E6 Drive | 6=E6 Swarm | 7=E10 Live | 8=E14 Aria2"
+            f"5=GDrive Direct | 6=GDrive Swarm | 7=Mega.nz Upload | 8=E14 Aria2"
         ),
         'reply_markup': kb,
         'disable_web_page_preview': True
@@ -8978,9 +9344,9 @@ def _tg_handle_incoming_media(token, chat_id, msg):
                 f"⏳ Link Expiry: {_tg_fmt_remaining(expires_at)} remaining (Valid 7 days · auto-deletes {exp_utc})"
             )
             if stat_mid:
-                _tg_api(token, 'editMessageText', {'chat_id': chat_id, 'message_id': stat_mid, 'text': fin_txt, 'disable_web_page_preview': True})
+                _tg_api(token, 'editMessageText', {'chat_id': chat_id, 'message_id': stat_mid, 'text': fin_txt, 'reply_markup': _tg_post_kb(fp=out_path), 'disable_web_page_preview': True})
             else:
-                _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': fin_txt, 'disable_web_page_preview': True})
+                _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': fin_txt, 'reply_markup': _tg_post_kb(fp=out_path), 'disable_web_page_preview': True})
         except Exception as e:
             done_ev.set()
             for fc in (tmp_path, out_path):
@@ -9151,11 +9517,11 @@ def _tg_handle_command(token, chat_id, text, msg_id=None):
         '2': 'ram', 'e2': 'ram', '/e2': 'ram',
         '3': 'multi', 'e3': 'multi', '/e3': 'multi',
         '4': 'swarm', 'e4': 'swarm', '/e4': 'swarm',
-        '5': 'drive', 'e6': 'drive', '/e6': 'drive',
+        '5': 'drive', 'e5': 'drive', 'e6': 'drive', '/e5': 'drive', '/e6': 'drive',
         '6': 'drive_swarm', '6s': 'drive_swarm', '5s': 'drive_swarm', 'e6s': 'drive_swarm', '/e6s': 'drive_swarm',
-        '7': 'live', '10': 'live', 'e10': 'live', '/e10': 'live',
-        '8': 'aria2', '14': 'aria2', 'e14': 'aria2', '/e14': 'aria2', 'aria2': 'aria2', '/aria2': 'aria2', 'a': 'aria2',
-        'm': 'mega', 'mega': 'mega', '/mega': 'mega'
+        '7': 'mega_upload', 'e7': 'mega_upload', '/e7': 'mega_upload', 'm': 'mega_upload', 'mega': 'mega_upload', '/mega': 'mega_upload',
+        '10': 'live', 'e10': 'live', '/e10': 'live',
+        '8': 'aria2', '14': 'aria2', 'e14': 'aria2', '/e14': 'aria2', 'aria2': 'aria2', '/aria2': 'aria2', 'a': 'aria2'
     }
     if not arg and cmd in reply_choice_map:
         with tg_pending_lock:
@@ -9193,12 +9559,13 @@ def _tg_handle_command(token, chat_id, text, msg_id=None):
             f"☁️ Link Host: {base}\n\n"
             "Send any URL / magnet / mega.nz -> Tap button or reply:\n"
             "1=E1 Disk | 2=E2 Proxy | 3=E3 Multi | 4=E4 Swarm\n"
-            "5=E6 GDrive | 6=E6 Drive Swarm | 7=E10 Live MKV | 8=E14 Aria2 | m=Mega\n\n"
-            "Send any File/Video/Audio -> Creates 7-day Cloudflare Tunnel Link + Buttons!\n"
+            "5=GDrive Direct | 6=GDrive Swarm | 7=Mega.nz Upload | 8=E14 Aria2\n\n"
+            "Send any File/Video/Audio -> Creates 7-day Resume-Ready Cloudflare Link + Buttons!\n"
             "/panel — Interactive maintenance control menu\n"
-            "/ls [folder] — Browse /downloads with Send/Drive/Del buttons\n"
+            "/ls [folder] — Browse /downloads with Send/Drive/Mega/Del buttons\n"
             "/rm <name> — Delete file from /downloads\n"
-            "/gdrive <fid_or_name> — Upload to Google Drive -> Direct Link\n"
+            "/gdrive <fid_or_name> — Upload to Google Drive -> Direct GDrive + VPS Links\n"
+            "/mega <url_or_name> — Upload URL/file to Mega.nz -> Mega + VPS Links\n"
             "/extract [on|off|file] — Toggle auto-extract or extract archive\n"
             "/daily [auto on|off] — Daily traffic, storage & expense digest\n"
             "paid — Home monthly expense mode (`Rs.500 spends in grocery`)\n"
@@ -9299,11 +9666,14 @@ def _tg_handle_command(token, chat_id, text, msg_id=None):
         mid_g = (res_m.get('result') or {}).get('message_id')
         try:
             gd = _tg_upload_gdrive_with_link(fp)
+            rel_g = os.path.relpath(fp, DL_DIR).replace('\\', '/')
+            vps_g = f"{base}/files/{urllib.parse.quote(rel_g)}?sig={_file_sig(rel_g)}"
             out_t = (
                 f"✅ Uploaded to Google Drive!\n"
                 f"📄 {nm}\n"
-                f"⬇ Direct Download Link:\n{gd['direct_url']}\n"
-                f"🔗 View URL:\n{gd['view_url']}"
+                f"☁️ Direct GDrive Link:\n{gd['direct_url']}\n"
+                f"👁 View GDrive:\n{gd['view_url']}\n"
+                f"⬇ VPS Link (Resume Ready):\n{vps_g}"
             )
             if mid_g:
                 _tg_api(token, 'editMessageText', {'chat_id': chat_id, 'message_id': mid_g, 'text': out_t, 'disable_web_page_preview': True})
@@ -9382,7 +9752,34 @@ def _tg_handle_command(token, chat_id, text, msg_id=None):
         _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': _tg_build_daily_digest(), 'disable_web_page_preview': True})
         return
 
-    eng_map = {'/e1': 'disk', '/e2': 'ram', '/e3': 'multi', '/e4': 'swarm', '/e5': 'drive', '/e6': 'drive', '/e6s': 'drive_swarm', '/e7': 'live', '/e8': 'aria2', '/e10': 'live', '/e14': 'aria2', '/aria2': 'aria2', '/mega': 'mega'}
+    if cmd == '/mega':
+        if not arg:
+            _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': 'Usage: /mega <url or local filename>'})
+            return
+        if re.search(r'mega\.(?:nz|co\.nz)/', arg, re.I):
+            _tg_launch_engine(token, chat_id, arg, 'mega')
+            return
+        if re.match(r'^https?://', arg, re.I):
+            _tg_launch_engine(token, chat_id, arg, 'mega_upload')
+            return
+        fp_m, nm_m = _tg_find_local_file(arg)
+        if not fp_m:
+            _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': 'File not found in /downloads (or send a full https:// URL).'})
+            return
+        if not _load_mega_creds():
+            _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': '⚠️ Connect your Mega.nz account first in Engine 7 on the Dashboard!'})
+            return
+        _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': f"🟥 Uploading {nm_m} ({fmt_bytes(os.path.getsize(fp_m))}) to Mega.nz..."})
+        ok_m, res_m = _mega_upload_local(fp_m)
+        if ok_m:
+            rel_m = os.path.relpath(fp_m, DL_DIR).replace('\\', '/')
+            vps_m = f"{base}/files/{urllib.parse.quote(rel_m)}?sig={_file_sig(rel_m)}"
+            _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': f"✅ Uploaded to Mega.nz!\n📄 {nm_m}\n🟥 Mega.nz Link:\n{res_m.get('url', '')}\n⬇ VPS Link (Resume Ready):\n{vps_m}", 'disable_web_page_preview': True})
+        else:
+            _tg_api(token, 'sendMessage', {'chat_id': chat_id, 'text': f"❌ Mega upload error: {res_m}"})
+        return
+
+    eng_map = {'/e1': 'disk', '/e2': 'ram', '/e3': 'multi', '/e4': 'swarm', '/e5': 'drive', '/e6': 'drive_swarm', '/e6s': 'drive_swarm', '/e7': 'mega_upload', '/e8': 'aria2', '/e10': 'live', '/e14': 'aria2', '/aria2': 'aria2', '/megadl': 'mega'}
     eng = eng_map.get(cmd)
     if eng:
         if not arg:
@@ -9483,11 +9880,12 @@ def tg_bot_worker():
                                         _tg_api(tok, 'sendMessage', {'chat_id': fc, 'text': '⚠️ File no longer exists on VPS.'})
                                         return
                                     nm_t = os.path.basename(fp_t)
+                                    vps_t = f"{base}/files/{urllib.parse.quote(os.path.relpath(fp_t, DL_DIR).replace(chr(92), '/'))}?sig={_file_sig(os.path.relpath(fp_t, DL_DIR).replace(chr(92), '/'))}"
                                     if an == 'drv':
                                         _tg_api(tok, 'sendMessage', {'chat_id': fc, 'text': f'☁️ Uploading {nm_t} to Google Drive...'})
                                         try:
                                             gd = _tg_upload_gdrive_with_link(fp_t, fid=fid_t)
-                                            _tg_api(tok, 'sendMessage', {'chat_id': fc, 'text': f"✅ Uploaded to Google Drive!\n📄 {nm_t}\n⬇ Direct Link:\n{gd['direct_url']}\n🔗 View:\n{gd['view_url']}", 'disable_web_page_preview': True})
+                                            _tg_api(tok, 'sendMessage', {'chat_id': fc, 'text': f"✅ Uploaded to Google Drive!\n📄 {nm_t}\n☁️ Direct GDrive Link:\n{gd['direct_url']}\n👁 View GDrive:\n{gd['view_url']}\n⬇ VPS Link (Resume Ready):\n{vps_t}", 'disable_web_page_preview': True})
                                         except Exception as ex:
                                             _tg_api(tok, 'sendMessage', {'chat_id': fc, 'text': f'❌ Drive upload error: {ex}'})
                                     elif an == 'gf':
@@ -9495,9 +9893,9 @@ def tg_bot_worker():
                                         ok, res = _gofile_upload_local(fp_t)
                                         _tg_api(tok, 'sendMessage', {'chat_id': fc, 'text': (f"✅ Uploaded to Gofile!\n📄 {nm_t}\n🔗 {res.get('downloadPage','')}" if ok else f"❌ Gofile error: {res}"), 'disable_web_page_preview': True})
                                     elif an == 'mg':
-                                        _tg_api(tok, 'sendMessage', {'chat_id': fc, 'text': f'📥 Uploading {nm_t} to Mega.nz...'})
+                                        _tg_api(tok, 'sendMessage', {'chat_id': fc, 'text': f'🟥 Uploading {nm_t} to Mega.nz...'})
                                         ok, res = _mega_upload_local(fp_t)
-                                        _tg_api(tok, 'sendMessage', {'chat_id': fc, 'text': (f"✅ Uploaded to Mega.nz!\n📄 {nm_t}\n🔗 {res.get('url','')}" if ok else f"❌ Mega error: {res}"), 'disable_web_page_preview': True})
+                                        _tg_api(tok, 'sendMessage', {'chat_id': fc, 'text': (f"✅ Uploaded to Mega.nz!\n📄 {nm_t}\n🟥 Mega.nz Link:\n{res.get('url','')}\n⬇ VPS Link (Resume Ready):\n{vps_t}" if ok else f"❌ Mega error: {res}"), 'disable_web_page_preview': True})
                                     elif an == 'ext':
                                         try:
                                             od = _extract_archive_safe(fp_t)
@@ -9579,12 +9977,13 @@ def tg_bot_worker():
 
 threading.Thread(target=tg_bot_worker, daemon=True).start()
 
-TG_HTML = r"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Telegram Bot Controller</title><style>:root{--bg:#0a0c10;--card:#14171f;--text:#e2e8f0;--accent:#0ea5e9}body{background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;padding:20px;max-width:880px;margin:auto}h2{border-bottom:2px solid #2d3748;padding-bottom:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}.box{background:var(--card);border:1px solid #2d3748;border-radius:10px;padding:20px;margin-bottom:18px}label{display:block;font-size:12px;color:#94a3b8;margin-bottom:5px;font-weight:700}input,select{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #334155;background:#000;color:#fff;font-size:14px;margin-bottom:14px;outline:none}.chk{display:flex;align-items:center;gap:10px;margin-bottom:10px;font-size:14px;cursor:pointer}input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:#10b981;cursor:pointer}.enable-banner{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;background:#0b1320;border:2px solid #10b981;border-radius:10px;padding:14px 16px;margin-bottom:16px}button{padding:11px 16px;border-radius:8px;border:none;font-weight:700;cursor:pointer;background:var(--accent);color:#000;margin-right:8px}a.btn{text-decoration:none;background:#334155;color:#fff;padding:7px 14px;border-radius:6px;font-size:13px;font-weight:700}.step{margin:8px 0;padding-left:8px;border-left:3px solid #0ea5e9;font-size:13px;line-height:1.6}.msgbox{margin-top:12px;padding:12px 14px;border-radius:8px;font-size:13px;font-weight:700;display:none}table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:8px;border-bottom:1px solid #1e293b;text-align:left}th{color:#94a3b8}</style></head><body><h2><span>🤖 Telegram Bot Controller &amp; Alerts</span><div style="display:flex;gap:8px;align-items:center"><span id="tg_badge" style="font-size:12px;padding:6px 10px;border-radius:6px;background:#1e293b;color:#94a3b8;font-weight:700">Loading...</span><a class="btn" href="/">↩ Dashboard</a></div></h2><div class="box" style="border-color:#f97316"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px"><div><div style="font-size:13px;font-weight:700;color:#fb923c">☁️ Always-On Free Cloudflare Tunnel (Hides VPS IP in Telegram Links)</div><div id="cf_url" style="font-family:monospace;font-size:13px;color:#34d399;margin-top:4px;word-break:break-all">Connecting...</div><div id="cf_meta" style="font-size:11px;color:#94a3b8;margin-top:2px"></div></div><button type="button" onclick="reconnectTunnel()" style="background:#f97316;color:#000;padding:9px 14px;font-size:12px">🔄 New Cloudflare Domain</button></div></div><div class="box"><div class="enable-banner"><label class="chk" style="margin:0;color:#fff;font-size:15px"><input type="checkbox" id="tg_en" checked onchange="syncEn(this.checked)"><span>✅ Enable Telegram Bot Remote Controller</span></label><select id="tg_en_sel" onchange="syncEn(this.value==='1')" style="width:auto;min-width:190px;margin:0;padding:8px 12px;font-weight:700;border-color:#10b981"><option value="1">🟢 Enabled (Active)</option><option value="0">⛔ Disabled (Paused)</option></select></div><label>1. Bot Token (from @BotFather):</label><input type="password" id="tg_tok" placeholder="123456789:AA..."><div id="pair_box" style="display:none;background:#06201a;border:1px solid #10b981;border-radius:8px;padding:12px 14px;margin-bottom:14px;font-size:13px"><div style="font-weight:700;color:#10b981;margin-bottom:6px">⚡ Multi-User /start Auto-Connect Ready!</div><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><a id="pair_link_btn" href="#" target="_blank" style="text-decoration:none;background:#10b981;color:#000;padding:9px 14px;border-radius:6px;font-weight:700;font-size:13px">🚀 Open Bot &amp; Admin Pair</a><a id="share_link_btn" href="#" target="_blank" style="text-decoration:none;background:#0ea5e9;color:#000;padding:9px 14px;border-radius:6px;font-weight:700;font-size:13px">👥 Share Multi-User Link (/start)</a><button type="button" onclick="copySecretCode()" style="background:#334155;color:#fff;font-size:12px;padding:9px 12px">📋 Copy Secret Code</button></div><div style="font-size:12px;color:#cbd5e1;margin-top:8px">Every user who opens this bot link and sends <code>/start</code> automatically connects with <b>"Server connected"</b> and gets Cloudflare Tunnel links!</div></div><label>2. Primary Admin Chat ID (optional — auto-filled on first /start or Auto-Detect):</label><div style="display:flex;gap:8px;margin-bottom:14px"><input type="text" id="tg_cid" placeholder="Auto-filled on first /start or click Auto-Detect" style="margin:0"><button type="button" onclick="detectChat()" style="background:#0ea5e9;color:#000;white-space:nowrap">🔍 Auto-Detect &amp; Enable</button></div><label>Custom Domain Override (leave BLANK to always use Free Cloudflare Tunnel HTTPS URL):</label><input type="text" id="tg_pub" placeholder="Leave blank for automatic trycloudflare.com tunnel (or https://my-domain.com)"><label>Fallback Engine (for API/automation webhooks):</label><select id="tg_eng"><option value="multi">Engine 3: Multi Connection Disk Upload</option><option value="disk">Engine 1: Single Connection Disk Upload</option><option value="live">Engine 10: Live/HLS/DASH -> MKV</option><option value="ram">Engine 2: Proxy Link (Single)</option><option value="swarm">Engine 4: Proxy Link (Multi)</option><option value="drive">Engine 6: Google Drive Upload</option></select><label style="margin-top:6px">Optional: Unlock >20 MB – 2 GB Telegram File Cloudflare Links (MTProto from my.telegram.org):</label><div class="input-group" style="display:flex;gap:8px;margin-bottom:14px"><input type="text" id="tg_api_id" placeholder="Telegram API ID (optional)" style="margin:0"><input type="password" id="tg_api_hash" placeholder="Telegram API Hash (optional)" style="margin:0"></div><label style="margin-top:6px">Automatic Monitoring Alerts:</label><label class="chk"><input type="checkbox" id="al_dl" checked><span>Download Completed / Failed</span></label><label class="chk"><input type="checkbox" id="al_disk" checked><span>Low Disk Space Guard Triggered</span></label><label class="chk"><input type="checkbox" id="al_vpn" checked><span>VPN Port Uptime (Down / Restored)</span></label><label class="chk"><input type="checkbox" id="al_boot" checked><span>VPS Reboot Start &amp; Boot Completed</span></label><div style="margin-top:16px"><button type="button" onclick="saveTg(false)">💾 Save &amp; Apply</button><button type="button" onclick="testTg()" style="background:#10b981">📨 Send Test Alert</button></div><div id="tg_msg" class="msgbox"></div></div><div class="box"><h3 style="margin-top:0">👥 Connected Multi-Users (<span id="u_cnt">0</span>)</h3><table><thead><tr><th>Chat ID</th><th>Username / Name</th><th>Role</th><th>Action</th></tr></thead><tbody id="u_rows"><tr><td colspan="4" style="color:#64748b">No users connected yet. Share bot &amp; send /start!</td></tr></tbody></table></div><div class="box"><h3 style="margin-top:0">📲 Multi-User &amp; Cloudflare Link Guide</h3><div class="step"><b>Step 1:</b> Create a bot in <code>@BotFather</code>, paste the HTTP Token above, and click <b>💾 Save &amp; Apply</b>.</div><div class="step"><b>Step 2:</b> Share your bot link (any user who opens the bot and sends <code>/start</code> automatically gets connected with <code>Server connected</code>!).</div><div class="step"><b>Step 3:</b> Every download link generated for Telegram automatically hides your VPS IP behind the free <code>https://*.trycloudflare.com</code> tunnel (and auto-reconnects with a new domain if dropped).</div></div><div class="box"><h3 style="margin-top:0">📱 Interactive Bot Commands &amp; Features</h3><pre style="margin:0;color:#cbd5e1;font-size:12px;line-height:1.5;overflow-x:auto">/start                 — Auto-connect multi-users to VPS ("Server connected")
-Any URL / magnet / mega.nz — Tap button or reply 1=E1..8=E14 / m=Mega
-Send File/Video/Photo  — Generates 7-day Cloudflare Link + Drive/Gofile/Mega/Extract buttons
+TG_HTML = r"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Telegram Bot Controller</title><style>:root{--bg:#0a0c10;--card:#14171f;--text:#e2e8f0;--accent:#0ea5e9}body{background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;padding:20px;max-width:880px;margin:auto}h2{border-bottom:2px solid #2d3748;padding-bottom:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}.box{background:var(--card);border:1px solid #2d3748;border-radius:10px;padding:20px;margin-bottom:18px}label{display:block;font-size:12px;color:#94a3b8;margin-bottom:5px;font-weight:700}input,select{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #334155;background:#000;color:#fff;font-size:14px;margin-bottom:14px;outline:none}.chk{display:flex;align-items:center;gap:10px;margin-bottom:10px;font-size:14px;cursor:pointer}input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:#10b981;cursor:pointer}.enable-banner{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;background:#0b1320;border:2px solid #10b981;border-radius:10px;padding:14px 16px;margin-bottom:16px}button{padding:11px 16px;border-radius:8px;border:none;font-weight:700;cursor:pointer;background:var(--accent);color:#000;margin-right:8px}a.btn{text-decoration:none;background:#334155;color:#fff;padding:7px 14px;border-radius:6px;font-size:13px;font-weight:700}.step{margin:8px 0;padding-left:8px;border-left:3px solid #0ea5e9;font-size:13px;line-height:1.6}.msgbox{margin-top:12px;padding:12px 14px;border-radius:8px;font-size:13px;font-weight:700;display:none}table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:8px;border-bottom:1px solid #1e293b;text-align:left}th{color:#94a3b8}</style></head><body><h2><span>🤖 Telegram Bot Controller &amp; Alerts</span><div style="display:flex;gap:8px;align-items:center"><span id="tg_badge" style="font-size:12px;padding:6px 10px;border-radius:6px;background:#1e293b;color:#94a3b8;font-weight:700">Loading...</span><a class="btn" href="/">↩ Dashboard</a></div></h2><div class="box" style="border-color:#f97316"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px"><div><div style="font-size:13px;font-weight:700;color:#fb923c">☁️ Always-On Free Cloudflare Tunnel (Hides VPS IP in Telegram Links)</div><div id="cf_url" style="font-family:monospace;font-size:13px;color:#34d399;margin-top:4px;word-break:break-all">Connecting...</div><div id="cf_meta" style="font-size:11px;color:#94a3b8;margin-top:2px"></div></div><button type="button" onclick="reconnectTunnel()" style="background:#f97316;color:#000;padding:9px 14px;font-size:12px">🔄 New Cloudflare Domain</button></div></div><div class="box"><div class="enable-banner"><label class="chk" style="margin:0;color:#fff;font-size:15px"><input type="checkbox" id="tg_en" checked onchange="syncEn(this.checked)"><span>✅ Enable Telegram Bot Remote Controller</span></label><select id="tg_en_sel" onchange="syncEn(this.value==='1')" style="width:auto;min-width:190px;margin:0;padding:8px 12px;font-weight:700;border-color:#10b981"><option value="1">🟢 Enabled (Active)</option><option value="0">⛔ Disabled (Paused)</option></select></div><label>1. Bot Token (from @BotFather):</label><input type="password" id="tg_tok" placeholder="123456789:AA..."><div id="pair_box" style="display:none;background:#06201a;border:1px solid #10b981;border-radius:8px;padding:12px 14px;margin-bottom:14px;font-size:13px"><div style="font-weight:700;color:#10b981;margin-bottom:6px">⚡ Multi-User /start Auto-Connect Ready!</div><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><a id="pair_link_btn" href="#" target="_blank" style="text-decoration:none;background:#10b981;color:#000;padding:9px 14px;border-radius:6px;font-weight:700;font-size:13px">🚀 Open Bot &amp; Admin Pair</a><a id="share_link_btn" href="#" target="_blank" style="text-decoration:none;background:#0ea5e9;color:#000;padding:9px 14px;border-radius:6px;font-weight:700;font-size:13px">👥 Share Multi-User Link (/start)</a><button type="button" onclick="copySecretCode()" style="background:#334155;color:#fff;font-size:12px;padding:9px 12px">📋 Copy Secret Code</button></div><div style="font-size:12px;color:#cbd5e1;margin-top:8px">Every user who opens this bot link and sends <code>/start</code> automatically connects with <b>"Server connected"</b> and gets Cloudflare Tunnel links!</div></div><label>2. Primary Admin Chat ID (optional — auto-filled on first /start or Auto-Detect):</label><div style="display:flex;gap:8px;margin-bottom:14px"><input type="text" id="tg_cid" placeholder="Auto-filled on first /start or click Auto-Detect" style="margin:0"><button type="button" onclick="detectChat()" style="background:#0ea5e9;color:#000;white-space:nowrap">🔍 Auto-Detect &amp; Enable</button></div><label>Custom Domain Override (leave BLANK to always use Free Cloudflare Tunnel HTTPS URL):</label><input type="text" id="tg_pub" placeholder="Leave blank for automatic trycloudflare.com tunnel (or https://my-domain.com)"><label>Fallback Engine (for API/automation webhooks):</label><select id="tg_eng"><option value="multi">Engine 3: Multi Connection Disk Upload</option><option value="disk">Engine 1: Single Connection Disk Upload</option><option value="ram">Engine 2: Proxy Link (Single)</option><option value="swarm">Engine 4: Proxy Link (Multi)</option><option value="drive">No. 5: Google Drive Direct Upload</option><option value="drive_swarm">No. 6: Google Drive Swarm Upload</option><option value="mega_upload">No. 7: Mega.nz Upload (Mega + VPS Link)</option></select><label style="margin-top:6px">Optional: Unlock >20 MB – 2 GB Telegram File Cloudflare Links (MTProto from my.telegram.org):</label><div class="input-group" style="display:flex;gap:8px;margin-bottom:14px"><input type="text" id="tg_api_id" placeholder="Telegram API ID (optional)" style="margin:0"><input type="password" id="tg_api_hash" placeholder="Telegram API Hash (optional)" style="margin:0"></div><label style="margin-top:6px">Automatic Monitoring Alerts:</label><label class="chk"><input type="checkbox" id="al_dl" checked><span>Download Completed / Failed</span></label><label class="chk"><input type="checkbox" id="al_disk" checked><span>Low Disk Space Guard Triggered</span></label><label class="chk"><input type="checkbox" id="al_vpn" checked><span>VPN Port Uptime (Down / Restored)</span></label><label class="chk"><input type="checkbox" id="al_boot" checked><span>VPS Reboot Start &amp; Boot Completed</span></label><div style="margin-top:16px"><button type="button" onclick="saveTg(false)">💾 Save &amp; Apply</button><button type="button" onclick="testTg()" style="background:#10b981">📨 Send Test Alert</button></div><div id="tg_msg" class="msgbox"></div></div><div class="box"><h3 style="margin-top:0">👥 Connected Multi-Users (<span id="u_cnt">0</span>)</h3><table><thead><tr><th>Chat ID</th><th>Username / Name</th><th>Role</th><th>Action</th></tr></thead><tbody id="u_rows"><tr><td colspan="4" style="color:#64748b">No users connected yet. Share bot &amp; send /start!</td></tr></tbody></table></div><div class="box"><h3 style="margin-top:0">📲 Multi-User &amp; Cloudflare Link Guide</h3><div class="step"><b>Step 1:</b> Create a bot in <code>@BotFather</code>, paste the HTTP Token above, and click <b>💾 Save &amp; Apply</b>.</div><div class="step"><b>Step 2:</b> Share your bot link (any user who opens the bot and sends <code>/start</code> automatically gets connected with <code>Server connected</code>!).</div><div class="step"><b>Step 3:</b> Every download link generated for Telegram automatically hides your VPS IP behind the free <code>https://*.trycloudflare.com</code> tunnel (and auto-reconnects with a new domain if dropped).</div></div><div class="box"><h3 style="margin-top:0">📱 Interactive Bot Commands &amp; Features</h3><pre style="margin:0;color:#cbd5e1;font-size:12px;line-height:1.5;overflow-x:auto">/start                 — Auto-connect multi-users to VPS ("Server connected")
+Any URL / magnet / mega.nz — Tap button or reply 1=E1..6=GDrive / 7=Mega / 8=Aria2
+Send File/Video/Photo  — Generates 7-day Resume-Ready Cloudflare Link + Drive/Gofile/Mega buttons
 /panel                 — Interactive maintenance menu
 /ls [folder] &amp; /rm     — Paginated /downloads file browser &amp; delete
-/gdrive &lt;fid or name&gt;  — Upload to Google Drive &amp; reply with Direct Link
+/gdrive &lt;fid or name&gt;  — Upload to Google Drive -&gt; Direct GDrive + VPS Links
+/mega &lt;url or name&gt;    — Upload URL or local file to Mega.nz -&gt; Mega + VPS Links
 /extract [on|off|file] — Toggle auto-extract on completion or unpack archive
 /daily [auto on|off]   — Daily traffic, disk &amp; monthly expense digest
 paid                   — Home Daily Expense Tracker (`Rs.500 spends in grocery` summed from 1st)
@@ -10817,7 +11216,7 @@ VPN_PORT_ACTIVE=$(grep '^VPN_PORT=' .env 2>/dev/null | cut -d= -f2 || echo "8388
 for p in 80 ${VPN_PORT_ACTIVE}; do
     pids=$(sudo lsof -t -i :$p 2>/dev/null || true)
     for pid in $pids; do
-        if [ -n "$pid" ] && ! ps -p "$pid" -o comm= 2>/dev/null | grep -q docker; then
+        if [ -n "$pid" ] && ! ps -p "$pid" -o comm= 2>/dev/null | grep -qE 'docker|ssserver|vpn'; then
             echo -e "\r  ${YELLOW}[Auto-Fix] Killing conflicting host process ($pid) on port $p...${NC}"
             sudo kill -9 "$pid" 2>/dev/null || true
         fi
