@@ -313,6 +313,7 @@ if [ "$UPDATE_MODE" = true ] && [ -d "$STACK_DIR" ] && command -v docker &>/dev/
     log_step "1" "Fast Update Mode: Applying High-Speed TCP BBR & Stack Folders"
     exec_opt "Tuning kernel TCP BBR & high-throughput UDP/QUIC buffers (highest priority)" bash -c '
 sudo modprobe tcp_bbr 2>/dev/null || true
+sudo modprobe nf_conntrack 2>/dev/null || true
 cat << SYSEOF | sudo tee /etc/sysctl.d/999-zz-media-turbo.conf >/dev/null
 vm.swappiness = 10
 vm.vfs_cache_pressure = 50
@@ -340,6 +341,7 @@ net.core.netdev_budget = 600
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_notsent_lowat = 131072
+net.netfilter.nf_conntrack_acct = 1
 SYSEOF
 sudo rm -f /etc/sysctl.d/99-media-stack.conf 2>/dev/null || true
 sudo sysctl --system >/dev/null 2>&1 || true
@@ -362,6 +364,7 @@ fi
 '
 exec_opt "Tuning & persisting kernel memory & TCP BBR / UDP QUIC parameters (highest priority)" bash -c '
 sudo modprobe tcp_bbr 2>/dev/null || true
+sudo modprobe nf_conntrack 2>/dev/null || true
 cat << SYSEOF | sudo tee /etc/sysctl.d/999-zz-media-turbo.conf >/dev/null
 vm.swappiness = 10
 vm.vfs_cache_pressure = 50
@@ -389,6 +392,7 @@ net.core.netdev_budget = 600
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_notsent_lowat = 131072
+net.netfilter.nf_conntrack_acct = 1
 SYSEOF
 sudo rm -f /etc/sysctl.d/99-media-stack.conf 2>/dev/null || true
 sudo sysctl --system >/dev/null 2>&1 || true
@@ -1278,6 +1282,25 @@ http {
             proxy_send_timeout 86400s;
             add_header Cache-Control "private, no-transform" always;
         }
+        location /api/mpv/feed/ {
+            proxy_pass http://engine_up;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_socket_keepalive on;
+            proxy_set_header Host $host;
+            proxy_set_header Cookie $http_cookie;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_cache off;
+            gzip off;
+            tcp_nodelay on;
+            proxy_read_timeout 86400s;
+            proxy_send_timeout 86400s;
+            add_header X-Accel-Buffering "no" always;
+            add_header Cache-Control "no-store, no-transform" always;
+        }
         location /ariang/ {
             auth_request /_auth_dash;
             root /usr/share/nginx/html;
@@ -1706,7 +1729,7 @@ def enforce_api_auth():
 
 @app.after_request
 def add_header(response):
-    if request.path.startswith(('/files/', '/tg_dl/', '/ts_dl/', '/stream/', '/gofile_stream/', '/bzzhr_stream/', '/nova_stream/', '/drive_folder_dl/')):
+    if request.path.startswith(('/files/', '/tg_dl/', '/ts_dl/', '/stream/', '/gofile_stream/', '/bzzhr_stream/', '/nova_stream/', '/drive_folder_dl/', '/api/mpv/feed/')):
         response.headers.setdefault('Cache-Control', 'private, no-transform')
         return response
     response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0'
@@ -4077,10 +4100,14 @@ details.vault-det[open] summary{margin-bottom:6px}
   </div>
 
   <div class="engine-box" data-cat="transfers" style="border-top-color:#ef4444">
-    <div class="engine-title"><div class="engine-title-left"><span style="color:#f87171">📺 Engine 10: Live &amp; VOD → Growing .MKV</span></div><span class="etag">HLS/DASH/RTMP</span></div>
-    <div class="input-group"><input type="text" id="url_live" placeholder=".m3u8 / .mpd / RTMP / video page URL..."><select id="live_qual" style="max-width:110px"><option value="best">Best</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option><option value="audio">Audio</option></select><button onclick="addLiveStream()" style="background:#ef4444">🎬 Record</button></div>
+    <div class="engine-title"><div class="engine-title-left"><span style="color:#f87171">📺 Engine 10: Live &amp; VOD → Growing .MKV / MPV</span></div><span class="etag">2 BOXES • IPTV/HLS</span></div>
+    <div class="sub-lbl">Box 1: Direct Background Record → Growing .MKV / .TS</div>
+    <div class="input-group"><input type="text" id="url_live" placeholder=".m3u8 / .ts / .mpd / RTMP / video page URL..."><select id="live_qual" style="max-width:110px"><option value="best">Best</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option><option value="audio">Audio</option></select><button onclick="addLiveStream()" style="background:#ef4444">🎬 Record</button></div>
     <div class="input-group"><input type="text" id="live_headers" placeholder="Optional Headers (Referer: ... | Cookie: ...)" style="font-size:11.5px;padding:6px 8px"></div>
     <div class="chk-row"><label><input type="checkbox" id="live_subs"> Subs</label><label><input type="checkbox" id="live_autodrv"> Auto-Drive</label><label><input type="checkbox" id="live_delafter"> Free Local</label><label><input type="checkbox" id="live_autotg"> Auto-TG</label></div>
+    <div class="sub-lbl" style="margin-top:9px;color:#38bdf8">Box 2: Live Web-MPV Player (Play &amp; Record in New Webpage · Single Connection)</div>
+    <div class="input-group"><input type="text" id="url_live_mpv" placeholder="Paste live .m3u8 / .ts / .mpd / RTMP URL to watch &amp; record..."><button onclick="openLiveMpv()" style="background:linear-gradient(135deg,#0ea5e9,#6366f1);color:#fff">▶ Play &amp; Record</button></div>
+    <div class="input-group"><input type="text" id="live_mpv_headers" placeholder="Optional MPV Headers (blank = reuse Box 1 headers)" style="font-size:11.5px;padding:6px 8px"></div>
     <div class="engine-tasks" id="tasks_e10"></div>
   </div>
 
@@ -4324,6 +4351,7 @@ async function addMcDl(){
   if(!r.ok) toast(await r.text(), true); else toast("Started Multi-Cloud download!");
 }
 async function addLiveStream(){let u=document.getElementById("url_live").value.trim();if(!u)return toast("Stream URL required!",true);let h=document.getElementById("live_headers").value.trim(),ql=document.getElementById("live_qual").value;document.getElementById("url_live").value="";let q="/api/add?type=live&url="+encodeURIComponent(u)+"&quality="+encodeURIComponent(ql)+(h?"&headers="+encodeURIComponent(h):"");if(document.getElementById("live_subs").checked)q+="&embed_subs=1";if(document.getElementById("live_autodrv").checked)q+="&auto_drive=1";if(document.getElementById("live_delafter").checked)q+="&del_after=1";if(document.getElementById("live_autotg").checked)q+="&auto_tg=1";let r=await fetch(q);if(!r.ok)toast(await r.text(),true);else toast("Live recording started!")}
+function openLiveMpv(){let u=document.getElementById("url_live_mpv").value.trim()||document.getElementById("url_live").value.trim();if(!u)return toast("Paste a live stream URL first!",true);let h=(document.getElementById("live_mpv_headers").value.trim()||document.getElementById("live_headers").value.trim());let q="/mpv?url="+encodeURIComponent(u)+(h?"&headers="+encodeURIComponent(h):"");window.open(q,"_blank")}
 async function submitBatch(){let urls=document.getElementById("batch_urls").value.trim();if(!urls)return toast("Paste one or more URLs!",true);let t=document.getElementById("batch_type").value;let r=await fetch("/api/batch_add",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({urls,type:t,clouds:getMcClouds(),concurrency:parseInt(document.getElementById("batch_conc").value),folder_id:(document.getElementById("drive_folder_id")?document.getElementById("drive_folder_id").value.trim():""),auto_drive:document.getElementById("batch_autodrv").checked,delete_after_mirror:document.getElementById("batch_delafter").checked,auto_tg:document.getElementById("batch_autotg").checked})});let d=await r.json();if(d.success){document.getElementById("batch_urls").value="";document.getElementById("batch_msg").innerText="Queued "+d.queued+" URLs ("+d.concurrency+" conc)"+(d.skipped?` [${d.skipped} unsafe skipped]`:"")}else toast(d.error||"Batch error",true)}
 async function loadGuards(){let r=await fetch("/api/guards");if(!r.ok)return;let d=await r.json();if(d.guards){document.getElementById("g_disk").value=d.guards.min_disk_gb;document.getElementById("g_ram").value=d.guards.min_ram_mb;document.getElementById("g_ret").value=d.guards.retention_days||0;document.getElementById("g_spd").value=d.guards.max_speed_mbps||0;document.getElementById("g_pause").checked=!!d.guards.auto_pause}}
 async function saveGuards(){let r=await fetch("/api/guards",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({min_disk_gb:parseFloat(document.getElementById("g_disk").value),min_ram_mb:parseInt(document.getElementById("g_ram").value),retention_days:parseInt(document.getElementById("g_ret").value||0),max_speed_mbps:parseFloat(document.getElementById("g_spd").value||0),auto_pause:document.getElementById("g_pause").checked})});let d=await r.json();if(d.success)toast("Guards saved!")}
@@ -5313,6 +5341,84 @@ def _vpn_strip_ip(raw_ip):
         ip = ip.split('%', 1)[0]
     return ip
 
+def _is_public_client_ip(ip):
+    try:
+        obj = ipaddress.ip_address(_vpn_strip_ip(ip))
+        return not (obj.is_private or obj.is_loopback or obj.is_link_local or obj.is_multicast or obj.is_unspecified or obj.is_reserved)
+    except Exception:
+        return False
+
+_ss_recent = {}
+_ss_recent_lock = threading.Lock()
+
+def _vpn_parse_ss_output(so, vpn_p):
+    tcp_part, _, ct_part = (so or '').partition('__CT__')
+    agg = {}
+    def _ensure(rip, proto_lbl):
+        if not _is_public_client_ip(rip):
+            return None
+        if rip not in agg:
+            agg[rip] = {'user': rip, 'host': rip, 'protos': set(), 'state': 'Active', 'rx_bytes': 0, 'tx_bytes': 0}
+        agg[rip]['protos'].add(proto_lbl)
+        return agg[rip]
+    cur_peer = None
+    for raw_ln in tcp_part.splitlines():
+        ln = raw_ln.rstrip('\r')
+        if not ln or ln.startswith(('State', 'Recv-Q', 'Netid', 'LISTEN')):
+            continue
+        if ln.startswith((' ', '\t')):
+            if cur_peer:
+                mr = re.search(r'bytes_received:(\d+)', ln)
+                ms = re.search(r'bytes_sent:(\d+)', ln)
+                if mr: cur_peer['rx_bytes'] += int(mr.group(1))
+                if ms: cur_peer['tx_bytes'] += int(ms.group(1))
+        else:
+            ps = ln.split()
+            if len(ps) >= 5 and ':' in ps[4]:
+                st_tok = ps[0].upper()
+                rip = _vpn_strip_ip(ps[4].rsplit(':', 1)[0])
+                ent = _ensure(rip, 'TCP')
+                cur_peer = ent
+                if ent and st_tok in ('TIME-WAIT', 'CLOSE-WAIT', 'FIN-WAIT-1', 'FIN-WAIT-2'):
+                    if ent['state'] != 'Active':
+                        ent['state'] = 'Recent'
+                elif ent:
+                    ent['state'] = 'Active'
+    # Parse ALL TCP + UDP flows from /proc/net/nf_conntrack matching dport=vpn_p (excludes private/Docker IPs like 172.18.0.2!)
+    for raw_ln in ct_part.splitlines():
+        ln = raw_ln.strip()
+        if not ln or not re.search(rf'\bdport={int(vpn_p)}\b', ln):
+            continue
+        m_proto = re.search(r'\b(tcp|udp)\b', ln, re.I)
+        ms_ip = re.search(r'\bsrc=([0-9a-fA-F:.]+)', ln)
+        if not ms_ip:
+            continue
+        rip = _vpn_strip_ip(ms_ip.group(1))
+        if not _is_public_client_ip(rip):
+            continue
+        proto_lbl = m_proto.group(1).upper() if m_proto else 'TCP'
+        ent = _ensure(rip, proto_lbl)
+        if not ent:
+            continue
+        if 'ESTABLISHED' in ln or 'ASSURED' in ln or proto_lbl == 'UDP':
+            ent['state'] = 'Active'
+        mb_vals = re.findall(r'\bbytes=(\d+)', ln)
+        if len(mb_vals) >= 1:
+            ent['rx_bytes'] = max(ent['rx_bytes'], int(mb_vals[0]))
+        if len(mb_vals) >= 2:
+            ent['tx_bytes'] = max(ent['tx_bytes'], int(mb_vals[1]))
+    rows = []
+    for rip, ent in agg.items():
+        pl = '+'.join(sorted(ent['protos']))
+        rows.append({
+            'user': rip,
+            'host': rip,
+            'device': f"Outline/SS ({pl} · {ent['state']})",
+            'rx_bytes': ent['rx_bytes'],
+            'tx_bytes': ent['tx_bytes'],
+        })
+    return rows
+
 def _vpn_parse_swanctl_sas(sout, def_bucket='ikm'):
     rows = []
     cur = None
@@ -5373,58 +5479,38 @@ def _vpn_parse_swanctl_sas(sout, def_bucket='ikm'):
 @app.route('/api/vpn/live_users')
 def api_vpn_live_users():
     out = {'ss': [], 'wg': [], 'mq': [], 'ikm': [], 'ikp': [], 'sstp': []}
-    # 1. Shadowsocks / Outline (vpn runs in host network namespace — query via privileged terminal container's nsenter!)
+    # 1. Shadowsocks / Outline (vpn runs in host netns — read ss -tanpi AND full TCP+UDP nf_conntrack via terminal nsenter!)
     try:
         vpn_p = int(VPN_PORT)
         so = ''
         term_c = _vpn_find_container('terminal')
         if term_c and term_c.get('state') == 'running' and term_c.get('id'):
-            cmd_ss = f"nsenter -t 1 -n sh -c \"ss -tnpi '( sport = :{vpn_p} )' 2>/dev/null; echo __CT__; grep -E 'dport={vpn_p}( |$)' /proc/net/nf_conntrack 2>/dev/null | grep -E '^udp' | head -n 60 || true\""
+            cmd_ss = f"nsenter -t 1 -n sh -c \"ss -tanpi '( sport = :{vpn_p} )' 2>/dev/null; echo __CT__; grep -E 'dport={vpn_p}( |$)' /proc/net/nf_conntrack 2>/dev/null | head -n 120 || true\""
             _, so = _mqvpn_exec(term_c['id'], ['sh', '-c', cmd_ss], timeout=6)
         if not so:
-            so = subprocess.check_output(['ss', '-tnpi', f'( sport = :{vpn_p} )'], text=True, stderr=subprocess.DEVNULL, timeout=4)
-        tcp_part, _, ct_part = so.partition('__CT__')
-        cur_peer = None
-        for raw_ln in tcp_part.splitlines():
-            ln = raw_ln.rstrip('\r')
-            if not ln or ln.startswith(('State', 'Recv-Q', 'Netid')):
-                continue
-            if ln.startswith((' ', '\t')):
-                if cur_peer:
-                    mr = re.search(r'bytes_received:(\d+)', ln)
-                    ms = re.search(r'bytes_sent:(\d+)', ln)
-                    if mr: cur_peer['rx_bytes'] += int(mr.group(1))
-                    if ms: cur_peer['tx_bytes'] += int(ms.group(1))
-            else:
-                ps = ln.split()
-                if len(ps) >= 5 and ':' in ps[4]:
-                    rip = _vpn_strip_ip(ps[4].rsplit(':', 1)[0])
-                    if rip and rip not in ('0.0.0.0', '127.0.0.1', '*', '::'):
-                        cur_peer = {'user': rip, 'host': _vpn_rdns(rip), 'device': f'Outline/SS ({ps[0].upper()})', 'rx_bytes': 0, 'tx_bytes': 0}
-                        out['ss'].append(cur_peer)
-        # Also include active UDP Outline/SS peers via nf_conntrack when available
-        for raw_ln in ct_part.splitlines():
-            ms_ip = re.search(r'\bsrc=([0-9a-fA-F:.]+)', raw_ln)
-            mb_vals = re.findall(r'\bbytes=(\d+)', raw_ln)
-            if ms_ip:
-                rip = _vpn_strip_ip(ms_ip.group(1))
-                if rip and rip not in ('0.0.0.0', '127.0.0.1', '::'):
-                    rx_u = int(mb_vals[0]) if len(mb_vals) >= 1 else 0
-                    tx_u = int(mb_vals[1]) if len(mb_vals) >= 2 else 0
-                    out['ss'].append({'user': rip, 'host': _vpn_rdns(rip), 'device': 'Outline/SS (UDP)', 'rx_bytes': rx_u, 'tx_bytes': tx_u})
-        agg = {}
-        for p in out['ss']:
-            k = p['user']
-            if k not in agg:
-                agg[k] = dict(p)
-            else:
-                agg[k]['rx_bytes'] += p['rx_bytes']
-                agg[k]['tx_bytes'] += p['tx_bytes']
-                if 'UDP' in p['device'] and 'UDP' not in agg[k]['device']:
-                    agg[k]['device'] = 'Outline/SS (TCP+UDP)'
-        out['ss'] = []
-        for k, row in agg.items():
-            rb, tb = _vpn_calc_speed(f'ss:{k}', row['rx_bytes'], row['tx_bytes'])
+            so = subprocess.check_output(['ss', '-tanpi', f'( sport = :{vpn_p} )'], text=True, stderr=subprocess.DEVNULL, timeout=4)
+        live_rows = _vpn_parse_ss_output(so, vpn_p)
+        now_t = time.time()
+        with _ss_recent_lock:
+            for r in live_rows:
+                rip = r['user']
+                prev_r = _ss_recent.get(rip)
+                if prev_r:
+                    r['rx_bytes'] = max(r['rx_bytes'], prev_r.get('rx_bytes', 0))
+                    r['tx_bytes'] = max(r['tx_bytes'], prev_r.get('tx_bytes', 0))
+                _ss_recent[rip] = {'ts': now_t, 'row': dict(r), 'rx_bytes': r['rx_bytes'], 'tx_bytes': r['tx_bytes']}
+            # Prune entries unseen for > 90s so brief gaps between Outline bursts don't flicker
+            for old_ip in [k for k, v in _ss_recent.items() if now_t - v['ts'] > 90]:
+                _ss_recent.pop(old_ip, None)
+            snap = []
+            for rip, ent in _ss_recent.items():
+                row_copy = dict(ent['row'])
+                if now_t - ent['ts'] > 8 and 'Recent' not in row_copy['device']:
+                    row_copy['device'] = row_copy['device'].replace('Active', 'Idle')
+                snap.append(row_copy)
+        for row in snap:
+            row['host'] = _vpn_rdns(row['user'])
+            rb, tb = _vpn_calc_speed(f"ss:{row['user']}", row['rx_bytes'], row['tx_bytes'])
             row['rx_bps'], row['tx_bps'] = rb, tb
             out['ss'].append(row)
     except Exception:
@@ -10900,6 +10986,70 @@ def _check_drm_manifest(url, hdrs):
             pass
     return False
 
+def _redact_stream_url(u):
+    try:
+        pu = urllib.parse.urlparse(str(u or ''))
+        path_parts = [x for x in pu.path.split('/') if x]
+        if len(path_parts) >= 3 and path_parts[0].lower() in ('live', 'movie', 'series'):
+            red_p = f"/{path_parts[0]}/***" + f"/{path_parts[-1]}"
+        else:
+            red_p = pu.path
+        return f"{pu.scheme}://{pu.netloc}{red_p}"
+    except Exception:
+        return '<stream>'
+
+def _e10_log(msg):
+    txt = f"[ENGINE10] {msg}"
+    _log_event(txt)
+    try:
+        print(txt, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+def _build_stream_candidates(u):
+    cands = [u]
+    if re.search(r'/live/.+\.m3u8(\?.*)?$', u, re.I):
+        alt_ts = re.sub(r'\.m3u8(\?.*)?$', r'.ts\1', u, flags=re.I)
+        if alt_ts != u:
+            cands.append(alt_ts)
+    elif re.search(r'/live/.+\.ts(\?.*)?$', u, re.I):
+        alt_m3u = re.sub(r'\.ts(\?.*)?$', r'.m3u8\1', u, flags=re.I)
+        if alt_m3u != u:
+            cands.append(alt_m3u)
+    return cands
+
+def _mpv_build_ffmpeg_args(url, hdrs, ua, audio_mode='aac', out_target='pipe:1', out_fmt='mpegts', rw_us=8000000):
+    hdr_extra = dict(hdrs or {})
+    hdr_extra.setdefault('Accept', '*/*')
+    hdr_extra.setdefault('Connection', 'close')
+    ff_hdr_lines = ''.join(f'{k}: {v}\r\n' for k, v in hdr_extra.items() if k.lower() != 'user-agent')
+    is_hls = '.m3u8' in url.lower()
+    cmd = [
+        'ffmpeg', '-y', '-nostdin', '-loglevel', 'warning',
+        '-fflags', '+genpts+discardcorrupt+nobuffer',
+        '-err_detect', 'ignore_err', '-ignore_unknown',
+        '-probesize', '3M', '-analyzeduration', '3000000',
+        '-user_agent', ua,
+    ]
+    if ff_hdr_lines:
+        cmd += ['-headers', ff_hdr_lines]
+    if url.lower().startswith(('http://', 'https://')):
+        cmd += ['-rw_timeout', str(rw_us)]
+        if is_hls:
+            cmd += ['-allowed_extensions', 'ALL', '-protocol_whitelist', 'file,http,https,tcp,tls,crypto,pipe', '-http_persistent', '0', '-http_multiple', '0', '-live_start_index', '-1']
+        else:
+            cmd += ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_on_network_error', '1', '-reconnect_delay_max', '3']
+    cmd += ['-i', url, '-map', '0:v:0?', '-map', '0:a:0?', '-sn', '-dn', '-c:v', 'copy']
+    if audio_mode == 'aac':
+        cmd += ['-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000']
+    else:
+        cmd += ['-c:a', 'copy']
+    cmd += ['-avoid_negative_ts', 'make_zero', '-max_muxing_queue_size', '4096', '-f', out_fmt]
+    if out_fmt == 'mpegts':
+        cmd += ['-mpegts_flags', '+resend_headers']
+    cmd += [out_target]
+    return cmd
+
 def live_stream_worker(fid):
     with db_lock:
         if fid not in db:
@@ -10984,14 +11134,14 @@ def live_stream_worker(fid):
         if not direct_urls and is_direct_stream and not embed_subs:
             direct_urls = [u]
 
-        # Build Xtream .m3u8 -> .ts fallback candidate URL list (many Xtream panels serve .ts cleanly when .m3u8 stalls/403s)
+        # Build Xtream .m3u8 <-> .ts fallback candidate URL list (many Xtream panels serve .ts cleanly when .m3u8 stalls/403s)
         cand_stream_lists = []
         if direct_urls:
-            cand_stream_lists.append(direct_urls)
-            if len(direct_urls) == 1 and re.search(r'/live/.+\.m3u8(\?.*)?$', direct_urls[0], re.I):
-                alt_ts = re.sub(r'\.m3u8(\?.*)?$', r'.ts\1', direct_urls[0], flags=re.I)
-                if alt_ts != direct_urls[0]:
-                    cand_stream_lists.append([alt_ts])
+            if len(direct_urls) == 1:
+                for cu in _build_stream_candidates(direct_urls[0]):
+                    cand_stream_lists.append([cu])
+            else:
+                cand_stream_lists.append(direct_urls)
 
         hdr_extra = dict(hdrs)
         hdr_extra.setdefault('Accept', '*/*')
@@ -11002,18 +11152,18 @@ def live_stream_worker(fid):
         def build_ffmpeg_cmd(inputs, acodec='copy', ua_override=None, out_fmt='matroska', target_path=None):
             use_ua = ua_override or ua_val
             dst_p = target_path or out_path
-            cmd = ['ffmpeg', '-y', '-nostdin', '-loglevel', 'warning', '-fflags', '+genpts+discardcorrupt', '-err_detect', 'ignore_err', '-ignore_unknown', '-probesize', '10M', '-analyzeduration', '10M', '-user_agent', use_ua]
+            cmd = ['ffmpeg', '-y', '-nostdin', '-loglevel', 'warning', '-fflags', '+genpts+discardcorrupt', '-err_detect', 'ignore_err', '-ignore_unknown', '-probesize', '3M', '-analyzeduration', '3000000', '-user_agent', use_ua]
             if ff_hdr_lines:
                 cmd += ['-headers', ff_hdr_lines]
             for inp in inputs[:2]:
                 if inp.startswith(('http://', 'https://')):
                     is_hls_inp = '.m3u8' in inp.lower()
-                    cmd += ['-rw_timeout', '20000000']
+                    cmd += ['-rw_timeout', '8000000']
                     if is_hls_inp:
                         # HLS-native flags (do NOT pass -reconnect_at_eof 1 on live .m3u8!)
                         cmd += ['-allowed_extensions', 'ALL', '-protocol_whitelist', 'file,http,https,tcp,tls,crypto,pipe', '-http_persistent', '0', '-http_multiple', '0', '-live_start_index', '-1']
                     else:
-                        cmd += ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_on_network_error', '1', '-reconnect_delay_max', '5']
+                        cmd += ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_on_network_error', '1', '-reconnect_delay_max', '3']
                 cmd += ['-i', inp]
             if qual == 'audio':
                 cmd += ['-vn', '-c:a', acodec if acodec != 'copy' else 'copy']
@@ -11083,24 +11233,29 @@ def live_stream_worker(fid):
         rc = -1
         ua_tries = [hdrs['User-Agent']] if 'User-Agent' in hdrs else [iptv_ua, 'Lavf/60.16.100', SPOOF_AGENT]
         for s_urls in cand_stream_lists:
+            ext_lbl = '.ts' if '.ts' in s_urls[0].lower() else ('.m3u8' if '.m3u8' in s_urls[0].lower() else 'stream')
             for try_ua in ua_tries:
                 if os.path.exists(out_path) and os.path.getsize(out_path) >= 65536:
                     break
+                ua_short = try_ua.split('/', 1)[0]
+                st_try = f'Connecting {ua_short} ({ext_lbl})...'
                 with db_lock:
                     if fid in db:
-                        db[fid]['status'] = 'Streaming Live -> MKV...'
-                rc = run_ffmpeg_monitored(build_ffmpeg_cmd(s_urls, 'copy', ua_override=try_ua))
+                        db[fid]['status'] = st_try
+                rc = run_ffmpeg_monitored(build_ffmpeg_cmd(s_urls, 'copy', ua_override=try_ua), status_lbl=f'Streaming Live ({ext_lbl}/{ua_short}) -> MKV...')
                 if rc == -99 or (os.path.exists(out_path) and os.path.getsize(out_path) >= 65536):
                     break
+                _e10_log(f"fid={fid} rc={rc} ua={ua_short} url={_redact_stream_url(s_urls[0])} err={last_err_text[-200:]}")
                 if rc != 0:
-                    rc = run_ffmpeg_monitored(build_ffmpeg_cmd(s_urls, 'aac' if qual != 'audio' else 'libopus', ua_override=try_ua))
+                    rc = run_ffmpeg_monitored(build_ffmpeg_cmd(s_urls, 'aac' if qual != 'audio' else 'libopus', ua_override=try_ua), status_lbl=f'Streaming Live ({ext_lbl}/AAC) -> MKV...')
                 if rc == -99 or (os.path.exists(out_path) and os.path.getsize(out_path) >= 65536):
                     break
+                _e10_log(f"fid={fid} aac_rc={rc} ua={ua_short} url={_redact_stream_url(s_urls[0])} err={last_err_text[-200:]}")
             if rc == -99 or (os.path.exists(out_path) and os.path.getsize(out_path) >= 65536):
                 break
             if is_direct_stream:
                 ts_path = re.sub(r'\.mkv$', '.ts', out_path, flags=re.I)
-                rc_ts = run_ffmpeg_monitored(build_ffmpeg_cmd(s_urls, 'copy', ua_override=ua_tries[0], out_fmt='mpegts', target_path=ts_path), status_lbl='Streaming Live -> .TS...')
+                rc_ts = run_ffmpeg_monitored(build_ffmpeg_cmd(s_urls, 'copy', ua_override=ua_tries[0], out_fmt='mpegts', target_path=ts_path), status_lbl=f'Streaming Live ({ext_lbl}) -> .TS...')
                 if rc_ts == 0 and os.path.exists(ts_path) and os.path.getsize(ts_path) >= 65536:
                     out_path = ts_path
                     safe_title = re.sub(r'\.mkv$', '.ts', safe_title, flags=re.I)
@@ -11110,6 +11265,7 @@ def live_stream_worker(fid):
                             db[fid]['name'] = safe_title
                     rc = 0
                     break
+                _e10_log(f"fid={fid} ts_rc={rc_ts} url={_redact_stream_url(s_urls[0])} err={last_err_text[-200:]}")
 
         if (rc != 0 and rc != -99) and not embed_subs and (not os.path.exists(out_path) or os.path.getsize(out_path) < 65536):
             sl_cmd = ['streamlink', '--stdout', u, 'best']
@@ -12706,6 +12862,606 @@ def player_page():
     if not _is_dash_authed():
         return Response(LOGIN_HTML, mimetype='text/html', headers={'Content-Disposition': 'inline'})
     return Response(PLAYER_HTML, mimetype='text/html', headers={'Content-Disposition': 'inline'})
+
+# =============================================================================
+# ENGINE 10 BOX 2: WEB-MPV LIVE STUDIO (SINGLE-CONNECTION VPS RELAY + RECORD)
+# =============================================================================
+_mpv_sessions = {}
+_mpv_lock = threading.Lock()
+
+class _MpvHubSession:
+    def __init__(self, sid, url, raw_hdrs=''):
+        self.sid = sid
+        self.orig_url = url
+        self.raw_hdrs = raw_hdrs
+        self.hdrs = _parse_custom_headers(raw_hdrs)
+        parsed_b = os.path.basename(urllib.parse.urlparse(url).path).split('.')[0]
+        self.title = re.sub(r'[^a-zA-Z0-9._-]+', '_', parsed_b).strip('_')[:60] or f"live_{sid}"
+        self.lock = threading.Lock()
+        self.proc = None
+        self.stop_ev = threading.Event()
+        self.restart_ev = threading.Event()
+        self.active_url = url
+        self.ua_used = ''
+        self.state = 'connecting'
+        self.last_err = ''
+        self.bytes_in = 0
+        self.bitrate_bps = 0.0
+        self.started_at = time.time()
+        self.last_active = time.time()
+        self.clients = []
+        self.cand_idx = 0
+        self.rec_fid = ''
+        self.rec_state = 'idle'  # idle | recording | paused | stopped
+        self.rec_fh = None
+        self.rec_path = ''
+        self.rec_name = ''
+        self.rec_bytes = 0
+        self.rec_start = 0.0
+        self.rec_dl_url = ''
+        self.rec_play_url = ''
+        self.thread = threading.Thread(target=self._run_loop, daemon=True)
+        self.thread.start()
+
+    def _run_loop(self):
+        cands = _build_stream_candidates(self.orig_url)
+        ua_list = [self.hdrs['User-Agent']] if 'User-Agent' in self.hdrs else ['VLC/3.0.20 LibVLC/3.0.20', 'Lavf/60.16.100', SPOOF_AGENT]
+        combos = [(cu, ua, am) for cu in cands for ua in ua_list for am in ('aac', 'copy')]
+        idx = self.cand_idx % max(1, len(combos))
+        while not self.stop_ev.is_set():
+            self.restart_ev.clear()
+            cu, ua, am = combos[idx % len(combos)]
+            self.active_url = cu
+            self.ua_used = f"{ua.split('/', 1)[0]}/{am}"
+            with self.lock:
+                self.state = f"connecting ({'.ts' if '.ts' in cu.lower() else '.m3u8'}/{self.ua_used})"
+            cmd = _mpv_build_ffmpeg_args(cu, self.hdrs, ua, audio_mode=am, out_target='pipe:1', out_fmt='mpegts', rw_us=10000000)
+            try:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=65536, start_new_session=True)
+            except Exception as ex:
+                with self.lock:
+                    self.last_err = str(ex)[:200]
+                    self.state = 'error'
+                idx += 1
+                if self.stop_ev.wait(1.5):
+                    break
+                continue
+            with self.lock:
+                self.proc = proc
+            err_buf = []
+            def _drain_err(p=proc):
+                try:
+                    for raw_l in iter(p.stderr.readline, b''):
+                        ls = raw_l.decode('utf-8', 'ignore').strip()
+                        if ls:
+                            err_buf.append(ls)
+                            if len(err_buf) > 12:
+                                err_buf.pop(0)
+                except Exception:
+                    pass
+            te = threading.Thread(target=_drain_err, daemon=True)
+            te.start()
+            t_last = time.time()
+            b_last = self.bytes_in
+            got_bytes = 0
+            try:
+                while not self.stop_ev.is_set() and not self.restart_ev.is_set():
+                    ck = proc.stdout.read(32768)
+                    if not ck:
+                        break
+                    got_bytes += len(ck)
+                    now = time.time()
+                    with self.lock:
+                        self.bytes_in += len(ck)
+                        self.last_active = now
+                        self.state = 'playing'
+                        if now - t_last >= 1.0:
+                            self.bitrate_bps = ((self.bytes_in - b_last) * 8.0) / max(0.2, now - t_last)
+                            b_last, t_last = self.bytes_in, now
+                        for q in list(self.clients):
+                            q.append(ck)
+                        if self.rec_state == 'recording' and self.rec_fh:
+                            try:
+                                self.rec_fh.write(ck)
+                                self.rec_bytes += len(ck)
+                                if self.rec_fid in db:
+                                    db[self.rec_fid]['down'] = self.rec_bytes
+                            except Exception:
+                                pass
+            finally:
+                try:
+                    if proc.poll() is None:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                        proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                te.join(timeout=1)
+                with self.lock:
+                    if self.proc is proc:
+                        self.proc = None
+            if self.stop_ev.is_set():
+                break
+            err_s = ' | '.join(err_buf)[-240:]
+            if got_bytes < 65536 and not self.restart_ev.is_set():
+                with self.lock:
+                    self.last_err = err_s or f'Stream returned {got_bytes} bytes (rc={proc.returncode})'
+                _e10_log(f"mpv sid={self.sid} url={_redact_stream_url(cu)} ua={self.ua_used} bytes={got_bytes} err={self.last_err}")
+                idx += 1
+                self.cand_idx = idx
+                if self.stop_ev.wait(1.0):
+                    break
+            elif self.restart_ev.is_set():
+                idx = self.cand_idx
+            else:
+                # Stream dropped after playing fine — reconnect quickly on same combo
+                with self.lock:
+                    self.last_err = err_s or 'Stream dropped — reconnecting...'
+                    self.state = 'reconnecting'
+                if self.stop_ev.wait(1.0):
+                    break
+        self.stop_rec()
+        with self.lock:
+            self.state = 'closed'
+
+    def add_client(self):
+        q = collections.deque(maxlen=256)
+        with self.lock:
+            self.clients.append(q)
+            self.last_active = time.time()
+        return q
+
+    def remove_client(self, q):
+        with self.lock:
+            if q in self.clients:
+                self.clients.remove(q)
+            self.last_active = time.time()
+
+    def reconnect(self, switch_next=False):
+        with self.lock:
+            if switch_next:
+                self.cand_idx += 1
+            self.last_err = ''
+            self.state = 'reconnecting'
+            self.restart_ev.set()
+            p = self.proc
+        if p and p.poll() is None:
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+            except Exception:
+                pass
+
+    def start_rec(self):
+        with self.lock:
+            if self.rec_state in ('recording', 'paused') and self.rec_fh:
+                return {'success': True, 'rec_state': self.rec_state, 'fid': self.rec_fid, 'name': self.rec_name}
+            gs = get_guard_state()
+            if gs['low_disk']:
+                return {'success': False, 'error': f"Disk Space Guard Active ({gs['disk_free_gb']} GB free)"}
+            fid = str(uuid.uuid4())[:8]
+            ts_tag = time.strftime('%H%M%S')
+            fname = f"{self.title}_{ts_tag}.ts"
+            fpath = os.path.join(DL_DIR, f"{fid}_{fname}")
+            fh = open(fpath, 'wb', buffering=65536)
+            self.rec_fid = fid
+            self.rec_name = fname
+            self.rec_path = fpath
+            self.rec_fh = fh
+            self.rec_bytes = 0
+            self.rec_start = time.time()
+            self.rec_state = 'recording'
+            self.rec_dl_url = ''
+            self.rec_play_url = ''
+        with db_lock:
+            db[fid] = {
+                'id': fid, 'url': self.orig_url, 'name': fname, 'path': fpath,
+                'down': 0, 'total': 0, 'status': 'MPV Recording -> .TS...',
+                'start': self.rec_start, 'type': 'live'
+            }
+        save_db()
+        return {'success': True, 'rec_state': 'recording', 'fid': fid, 'name': fname}
+
+    def pause_rec(self):
+        with self.lock:
+            if self.rec_state == 'recording':
+                self.rec_state = 'paused'
+                if self.rec_fid in db:
+                    db[self.rec_fid]['status'] = 'Paused'
+                save_db()
+            return {'success': True, 'rec_state': self.rec_state}
+
+    def resume_rec(self):
+        with self.lock:
+            if self.rec_state == 'paused' and self.rec_fh:
+                self.rec_state = 'recording'
+                if self.rec_fid in db:
+                    db[self.rec_fid]['status'] = 'MPV Recording -> .TS...'
+                save_db()
+            return {'success': True, 'rec_state': self.rec_state}
+
+    def stop_rec(self):
+        with self.lock:
+            fh = self.rec_fh
+            self.rec_fh = None
+            fid = self.rec_fid
+            fpath = self.rec_path
+            fname = self.rec_name
+            was_active = self.rec_state in ('recording', 'paused')
+            self.rec_state = 'stopped' if was_active else 'idle'
+            sz = self.rec_bytes
+        if fh:
+            try:
+                fh.flush()
+                fh.close()
+            except Exception:
+                pass
+        if was_active and fpath and os.path.isfile(fpath):
+            sz = os.path.getsize(fpath)
+            rel = os.path.relpath(fpath, DL_DIR).replace('\\', '/')
+            dl_u = f"/files/{urllib.parse.quote(rel)}?sig={_file_sig(rel)}"
+            pl_u = f"/player?play={urllib.parse.quote(dl_u)}&title={urllib.parse.quote(fname)}"
+            with self.lock:
+                self.rec_bytes = sz
+                self.rec_dl_url = dl_u
+                self.rec_play_url = pl_u
+            with db_lock:
+                if fid in db:
+                    db[fid]['down'] = sz
+                    db[fid]['total'] = sz
+                    db[fid]['status'] = 'Completed' if sz > 0 else 'Stopped'
+            save_db()
+            return {'success': True, 'rec_state': 'stopped', 'name': fname, 'size': sz, 'dl_url': dl_u, 'play_url': pl_u}
+        return {'success': True, 'rec_state': self.rec_state, 'size': sz}
+
+    def close(self):
+        self.stop_ev.set()
+        p = None
+        with self.lock:
+            p = self.proc
+        if p and p.poll() is None:
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+            except Exception:
+                pass
+
+    def status_dict(self):
+        with self.lock:
+            return {
+                'sid': self.sid,
+                'title': self.title,
+                'state': self.state,
+                'ua_used': self.ua_used,
+                'ext': '.ts' if '.ts' in self.active_url.lower() else ('.m3u8' if '.m3u8' in self.active_url.lower() else 'stream'),
+                'bytes_in': self.bytes_in,
+                'bitrate_kbps': round(self.bitrate_bps / 1000.0, 1),
+                'viewers': len(self.clients),
+                'last_err': self.last_err,
+                'rec_state': self.rec_state,
+                'rec_fid': self.rec_fid,
+                'rec_name': self.rec_name,
+                'rec_bytes': self.rec_bytes,
+                'rec_elapsed': int(time.time() - self.rec_start) if (self.rec_state in ('recording', 'paused') and self.rec_start) else 0,
+                'rec_dl_url': self.rec_dl_url,
+                'rec_play_url': self.rec_play_url,
+                'direct_url': self.orig_url,
+            }
+
+def _mpv_gc_loop():
+    while True:
+        time.sleep(30)
+        now = time.time()
+        kill_list = []
+        with _mpv_lock:
+            for sid, s in list(_mpv_sessions.items()):
+                with s.lock:
+                    idle_s = now - s.last_active
+                    active_rec = s.rec_state in ('recording', 'paused')
+                    has_v = len(s.clients) > 0
+                    dead = s.state == 'closed'
+                if dead or (not has_v and not active_rec and idle_s > 180):
+                    kill_list.append(_mpv_sessions.pop(sid))
+        for s in kill_list:
+            s.close()
+
+threading.Thread(target=_mpv_gc_loop, daemon=True).start()
+
+@app.route('/api/mpv/open', methods=['POST'])
+def api_mpv_open():
+    d = request.get_json(silent=True) or {}
+    u = str(d.get('url') or '').strip()
+    hdrs = str(d.get('headers') or '').strip()
+    if not u:
+        return jsonify({'error': 'Stream URL required'}), 400
+    if not re.match(r'^(https?|rtmps?|rtsp)://', u, re.I):
+        u = 'http://' + u
+    ok_s, err_s = _is_safe_public_url(u, allow_stream_schemes=True)
+    if not ok_s:
+        return jsonify({'error': f'Blocked unsafe URL: {err_s}'}), 400
+    sid = uuid.uuid4().hex[:10]
+    sess = _MpvHubSession(sid, u, hdrs)
+    with _mpv_lock:
+        _mpv_sessions[sid] = sess
+    return jsonify({'success': True, 'sid': sid, 'title': sess.title, 'feed_url': f'/api/mpv/feed/{sid}', 'direct_url': u})
+
+@app.route('/api/mpv/feed/<sid>')
+def api_mpv_feed(sid):
+    with _mpv_lock:
+        sess = _mpv_sessions.get(sid)
+    if not sess:
+        return "MPV session expired or not found", 404
+    q = sess.add_client()
+    def _gen():
+        try:
+            idle_ticks = 0
+            while not sess.stop_ev.is_set():
+                if q:
+                    idle_ticks = 0
+                    yield q.popleft()
+                else:
+                    idle_ticks += 1
+                    if idle_ticks > 1200:
+                        break
+                    time.sleep(0.05)
+        finally:
+            sess.remove_client(q)
+    return Response(_gen(), mimetype='video/mp2t', headers={'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no', 'Connection': 'keep-alive'}, direct_passthrough=True)
+
+@app.route('/api/mpv/<sid>/status')
+def api_mpv_status(sid):
+    with _mpv_lock:
+        sess = _mpv_sessions.get(sid)
+    if not sess:
+        return jsonify({'error': 'Session not found'}), 404
+    return jsonify(sess.status_dict())
+
+@app.route('/api/mpv/<sid>/rec/<act>', methods=['POST'])
+def api_mpv_rec(sid, act):
+    with _mpv_lock:
+        sess = _mpv_sessions.get(sid)
+    if not sess:
+        return jsonify({'error': 'Session not found'}), 404
+    if act == 'start':
+        res = sess.start_rec()
+        return jsonify(res), (200 if res.get('success') else 400)
+    if act == 'pause':
+        return jsonify(sess.pause_rec())
+    if act == 'resume':
+        return jsonify(sess.resume_rec())
+    if act == 'stop':
+        return jsonify(sess.stop_rec())
+    return jsonify({'error': 'Invalid action'}), 400
+
+@app.route('/api/mpv/<sid>/reconnect', methods=['POST'])
+def api_mpv_reconnect(sid):
+    with _mpv_lock:
+        sess = _mpv_sessions.get(sid)
+    if not sess:
+        return jsonify({'error': 'Session not found'}), 404
+    d = request.get_json(silent=True) or {}
+    sess.reconnect(switch_next=bool(d.get('switch_next', True)))
+    return jsonify({'success': True})
+
+@app.route('/api/mpv/<sid>/close', methods=['POST'])
+def api_mpv_close(sid):
+    with _mpv_lock:
+        sess = _mpv_sessions.get(sid)
+        if sess and sess.rec_state not in ('recording', 'paused'):
+            _mpv_sessions.pop(sid, None)
+        else:
+            sess = None
+    if sess:
+        sess.close()
+    return jsonify({'success': True})
+
+MPV_HTML = r"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Web-MPV Live Studio — Engine 10</title>
+<script src="https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.js"></script>
+<style>
+:root{--bg:#050608;--panel:rgba(14,17,24,.92);--line:#273142;--accent:#38bdf8;--rec:#ef4444;--ok:#10b981;--warn:#f59e0b}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:#f1f5f9;font-family:system-ui,-apple-system,Segoe UI,sans-serif;height:100vh;width:100vw;overflow:hidden;display:flex;flex-direction:column}
+#stage{position:relative;flex:1;background:#000;display:flex;align-items:center;justify-content:center;overflow:hidden;cursor:pointer}
+video{width:100%;height:100%;object-fit:contain;background:#000}
+.topbar{position:absolute;top:0;left:0;right:0;z-index:20;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 14px;background:linear-gradient(to bottom,rgba(0,0,0,.85),transparent);transition:opacity .25s}
+.badge{font-size:11px;font-weight:800;padding:4px 8px;border-radius:6px;background:#1e293b;color:#38bdf8;white-space:nowrap}
+.badge-rec{background:#7f1d1d;color:#fecaca;border:1px solid #ef4444;display:none;align-items:center;gap:5px}
+.dot{width:8px;height:8px;border-radius:50%;background:#ef4444;display:inline-block;animation:pulse 1s infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
+.url-bar{flex:1;display:flex;gap:6px;min-width:220px}
+.url-bar input{flex:1;padding:6px 10px;border-radius:6px;border:1px solid #334155;background:rgba(0,0,0,.7);color:#00ffcc;font-family:ui-monospace,monospace;font-size:12px;outline:none}
+.btn{border:none;border-radius:6px;padding:6px 11px;font-weight:800;font-size:12px;cursor:pointer;color:#fff;background:#334155;white-space:nowrap;text-decoration:none;display:inline-flex;align-items:center;gap:4px}
+.btn:hover{filter:brightness(1.15)}
+.btn-rec{background:#dc2626}.btn-pause{background:#d97706;color:#000}.btn-ok{background:#10b981;color:#000}.btn-sky{background:#0284c7}
+#osd{position:absolute;top:64px;left:18px;z-index:25;background:rgba(0,0,0,.75);border:1px solid #334155;padding:7px 12px;border-radius:7px;font-family:ui-monospace,monospace;font-size:13px;color:#fff;display:none;pointer-events:none}
+#stats{position:absolute;top:64px;right:18px;z-index:25;background:rgba(0,0,0,.82);border:1px solid #334155;padding:10px 13px;border-radius:8px;font-family:ui-monospace,monospace;font-size:11.5px;line-height:1.55;color:#cbd5e1;display:none;min-width:265px}
+#saved_bar{position:absolute;bottom:86px;left:50%;transform:translateX(-50%);z-index:25;background:#062e24;border:1px solid #10b981;border-radius:8px;padding:8px 14px;display:none;gap:10px;align-items:center;flex-wrap:wrap;font-size:12.5px}
+#osc{position:absolute;bottom:0;left:0;right:0;z-index:20;background:linear-gradient(to top,rgba(0,0,0,.92),rgba(0,0,0,.45),transparent);padding:12px 16px 14px;transition:opacity .25s}
+.osc-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.osc-grp{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.vol{width:80px;accent-color:#38bdf8}
+.idle .topbar,.idle #osc{opacity:0}
+.status-msg{position:absolute;z-index:15;background:rgba(8,12,20,.88);border:1px solid #334155;padding:14px 20px;border-radius:10px;font-size:13px;text-align:center;max-width:480px;pointer-events:none}
+</style></head><body>
+<div id="stage">
+  <video id="vid" autoplay playsinline></video>
+  <div class="topbar">
+    <span class="badge">▶ Web-MPV Live Studio · Single-Conn Relay</span>
+    <span class="badge" id="st_pill" style="color:#f59e0b">IDLE</span>
+    <span class="badge badge-rec" id="rec_badge"><span class="dot" id="rec_dot"></span><span id="rec_txt">REC 00:00</span></span>
+    <div class="url-bar">
+      <input type="text" id="in_url" placeholder="Paste live .m3u8 / .ts / .mpd / RTMP stream URL...">
+      <button class="btn btn-sky" onclick="openStreamFromBar()">Load</button>
+    </div>
+    <a class="btn" href="/">↩ Dashboard</a>
+  </div>
+  <div id="osd"></div>
+  <div id="stats"></div>
+  <div class="status-msg" id="center_msg">Paste a live stream URL above or launch from Engine 10 Box 2.</div>
+  <div id="saved_bar"><span id="saved_txt">✅ Recording saved</span><a id="saved_dl" class="btn btn-ok" target="_blank">⬇ Download</a><a id="saved_pl" class="btn btn-sky" target="_blank">▶ Play Saved</a><button class="btn" onclick="document.getElementById('saved_bar').style.display='none'">✕</button></div>
+  <div id="osc">
+    <div class="osc-row">
+      <div class="osc-grp">
+        <button class="btn" id="btn_pp" onclick="togglePlay()" title="Space">⏸ Pause</button>
+        <button class="btn btn-ok" onclick="jumpLive()" title="G">● LIVE</button>
+        <button class="btn" id="btn_mute" onclick="toggleMute()" title="M">🔊</button>
+        <input type="range" class="vol" id="vol" min="0" max="1" step="0.05" value="1" oninput="setVol(this.value)">
+        <span style="font-size:11px;color:#94a3b8" id="br_lbl">0 kbps</span>
+      </div>
+      <div class="osc-grp">
+        <button class="btn btn-rec" id="btn_rec" onclick="recStart()">● Record</button>
+        <button class="btn btn-pause" id="btn_rec_pr" onclick="recPauseResume()" style="display:none">⏸ Pause Rec</button>
+        <button class="btn" id="btn_rec_stop" onclick="recStop()" style="display:none;background:#7f1d1d">■ Stop Rec</button>
+      </div>
+      <div class="osc-grp">
+        <button class="btn" onclick="reconnectStream()" title="R">↻ Switch/Retry</button>
+        <button class="btn" onclick="cycleAspect()" title="A">Fit</button>
+        <button class="btn" onclick="snapShot()" title="S">📷</button>
+        <button class="btn" onclick="toggleStats()" title="I">Stats</button>
+        <button class="btn" onclick="copyMpvCli()">mpv CLI</button>
+        <button class="btn" onclick="toggleFs()" title="F">⛶</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+const vid = document.getElementById("vid");
+const stage = document.getElementById("stage");
+let SID = "", DIRECT_URL = "", PLAYER = null, POLL_T = null, IDLE_T = null, OS_T = null;
+let ASPECT_IDX = 0, SHOW_STATS = false, REC_STATE = "idle", LAST_STATUS = {};
+
+function fmtTime(s){s=Math.max(0,Math.floor(s||0));let h=Math.floor(s/3600),m=Math.floor((s%3600)/60),sc=s%60;return (h?String(h).padStart(2,"0")+":":"")+String(m).padStart(2,"0")+":"+String(sc).padStart(2,"0")}
+function fmtMB(b){return ((b||0)/1048576).toFixed(1)+" MB"}
+function osd(txt){let el=document.getElementById("osd");el.innerText=txt;el.style.display="block";clearTimeout(OS_T);OS_T=setTimeout(()=>el.style.display="none",2200)}
+function bumpIdle(){stage.classList.remove("idle");clearTimeout(IDLE_T);IDLE_T=setTimeout(()=>{if(!SHOW_STATS && REC_STATE==="idle")stage.classList.add("idle")},3200)}
+stage.addEventListener("mousemove", bumpIdle);
+stage.addEventListener("click", e=>{if(e.target===vid||e.target===stage)togglePlay()});
+
+function destroyPlayer(){if(PLAYER){try{PLAYER.pause();PLAYER.unload();PLAYER.detachMediaElement();PLAYER.destroy()}catch(_){}PLAYER=null}}
+function attachMpegTs(feedUrl){
+  destroyPlayer();
+  if(!window.mpegts || !mpegts.isSupported()){
+    document.getElementById("center_msg").innerText="Browser MSE unsupported — use Copy mpv CLI or Chrome/Edge.";
+    document.getElementById("center_msg").style.display="block";
+    return;
+  }
+  PLAYER = mpegts.createPlayer(
+    {type:"mpegts", isLive:true, url:feedUrl, cors:false},
+    {enableWorker:true, lazyLoad:false, enableStashBuffer:true, stashInitialSize:128*1024, liveBufferLatencyChasing:true, liveBufferLatencyMaxLatency:4.5, liveBufferLatencyMinRemain:1.0, autoCleanupSourceBuffer:true}
+  );
+  PLAYER.attachMediaElement(vid);
+  PLAYER.load();
+  PLAYER.play().catch(()=>{});
+  PLAYER.on(mpegts.Events.ERROR, (et, ed)=>{
+    if(et==="NetworkError"||et==="MediaError"){
+      osd("Re-buffering live feed...");
+      setTimeout(()=>{if(SID)attachMpegTs(feedUrl)}, 2500);
+    }
+  });
+}
+
+async function openStream(u, hdrs){
+  if(!u) return;
+  document.getElementById("in_url").value = u;
+  document.getElementById("center_msg").style.display="block";
+  document.getElementById("center_msg").innerText="Starting single-connection VPS MPV relay...";
+  if(SID){try{await fetch("/api/mpv/"+SID+"/close",{method:"POST"})}catch(_){}}
+  destroyPlayer();
+  let r = await fetch("/api/mpv/open",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url:u,headers:hdrs||""})});
+  let d = await r.json();
+  if(!r.ok || !d.sid){document.getElementById("center_msg").innerText="❌ "+(d.error||"Failed to start relay");return}
+  SID = d.sid; DIRECT_URL = d.direct_url || u;
+  document.title = "MPV · "+(d.title||"Live");
+  attachMpegTs(d.feed_url);
+  clearInterval(POLL_T);
+  POLL_T = setInterval(pollStatus, 1000);
+  pollStatus();
+}
+function openStreamFromBar(){let u=document.getElementById("in_url").value.trim();if(u)openStream(u,"")}
+
+async function pollStatus(){
+  if(!SID) return;
+  try{
+    let r = await fetch("/api/mpv/"+SID+"/status");
+    if(!r.ok) return;
+    let d = await r.json();
+    LAST_STATUS = d;
+    REC_STATE = d.rec_state || "idle";
+    let sp = document.getElementById("st_pill");
+    sp.innerText = String(d.state||"idle").toUpperCase();
+    sp.style.color = d.state==="playing"?"#10b981":(d.state==="error"?"#ef4444":"#f59e0b");
+    document.getElementById("br_lbl").innerText = (d.bitrate_kbps||0).toFixed(0)+" kbps";
+    let cm = document.getElementById("center_msg");
+    if(d.state==="playing" && (d.bytes_in||0)>65536){cm.style.display="none"}
+    else{cm.style.display="block";cm.innerText = `Connecting via ${d.ua_used||"..."} (${d.ext||""})\n`+(d.last_err?`Last: ${d.last_err}`:"Buffering live stream...");}
+    let rb = document.getElementById("rec_badge"), bRec=document.getElementById("btn_rec"), bPr=document.getElementById("btn_rec_pr"), bSt=document.getElementById("btn_rec_stop");
+    if(REC_STATE==="recording"){
+      rb.style.display="inline-flex"; document.getElementById("rec_dot").style.animation="pulse 1s infinite";
+      document.getElementById("rec_txt").innerText = `REC ${fmtTime(d.rec_elapsed)} · ${fmtMB(d.rec_bytes)}`;
+      bRec.style.display="none"; bPr.style.display="inline-flex"; bPr.innerText="⏸ Pause Rec"; bSt.style.display="inline-flex";
+    } else if(REC_STATE==="paused"){
+      rb.style.display="inline-flex"; document.getElementById("rec_dot").style.animation="none";
+      document.getElementById("rec_txt").innerText = `PAUSED ${fmtTime(d.rec_elapsed)} · ${fmtMB(d.rec_bytes)}`;
+      bRec.style.display="none"; bPr.style.display="inline-flex"; bPr.innerText="▶ Resume Rec"; bSt.style.display="inline-flex";
+    } else {
+      rb.style.display="none"; bRec.style.display="inline-flex"; bPr.style.display="none"; bSt.style.display="none";
+    }
+    if(SHOW_STATS) renderStats();
+  }catch(_){}
+}
+function renderStats(){
+  let d = LAST_STATUS;
+  let w=vid.videoWidth||0, h=vid.videoHeight||0;
+  let buf=vid.buffered.length?(vid.buffered.end(vid.buffered.length-1)-vid.currentTime).toFixed(1):"0.0";
+  document.getElementById("stats").innerText =
+    `Web-MPV Live Stats (Engine 10)\n`+
+    `State      : ${d.state||"-"}\n`+
+    `Source UA  : ${d.ua_used||"-"} (${d.ext||"-"})\n`+
+    `Resolution : ${w}x${h}\n`+
+    `Live Rate  : ${(d.bitrate_kbps||0).toFixed(0)} kbps\n`+
+    `Ingested   : ${fmtMB(d.bytes_in)}\n`+
+    `Buffer     : ${buf}s | Viewers: ${d.viewers||1}\n`+
+    `Recording  : ${d.rec_state||"idle"} (${fmtMB(d.rec_bytes)})\n`+
+    (d.last_err?`Last Err   : ${d.last_err.slice(0,80)}`:"");
+}
+function toggleStats(){SHOW_STATS=!SHOW_STATS;document.getElementById("stats").style.display=SHOW_STATS?"block":"none";if(SHOW_STATS)renderStats()}
+function togglePlay(){if(vid.paused){vid.play().catch(()=>{});document.getElementById("btn_pp").innerText="⏸ Pause";osd("▶ Play")}else{vid.pause();document.getElementById("btn_pp").innerText="▶ Play";osd("⏸ View Paused (Rec unaffected)")}}
+function jumpLive(){if(vid.buffered.length){vid.currentTime=Math.max(0,vid.buffered.end(vid.buffered.length-1)-0.8);vid.play().catch(()=>{});osd("● Jumped to Live Edge")}}
+function toggleMute(){vid.muted=!vid.muted;document.getElementById("btn_mute").innerText=vid.muted?"🔇":"🔊";osd(vid.muted?"Muted":"Unmuted")}
+function setVol(v){vid.volume=parseFloat(v);vid.muted=(vid.volume===0);document.getElementById("btn_mute").innerText=vid.muted?"🔇":"🔊";osd("Volume "+Math.round(vid.volume*100)+"%")}
+function cycleAspect(){const modes=["contain","cover","fill"];ASPECT_IDX=(ASPECT_IDX+1)%modes.length;vid.style.objectFit=modes[ASPECT_IDX];osd("Aspect: "+modes[ASPECT_IDX])}
+function snapShot(){try{let c=document.createElement("canvas");c.width=vid.videoWidth||1280;c.height=vid.videoHeight||720;c.getContext("2d").drawImage(vid,0,0,c.width,c.height);let a=document.createElement("a");a.href=c.toDataURL("image/png");a.download="mpv_snap_"+Date.now()+".png";a.click();osd("📷 Snapshot saved")}catch(_){osd("Snapshot blocked")}}
+function toggleFs(){if(!document.fullscreenElement)stage.requestFullscreen?.();else document.exitFullscreen?.()}
+function copyMpvCli(){let feed=SID?(location.origin+"/api/mpv/feed/"+SID):DIRECT_URL;let cmd=`mpv --hwdec=auto --cache=yes "${feed}"`;navigator.clipboard?.writeText(cmd).then(()=>osd("Copied mpv CLI command!")).catch(()=>prompt("mpv CLI:",cmd))}
+async function reconnectStream(){if(!SID)return;osd("↻ Switching source UA / .m3u8↔.ts...");await fetch("/api/mpv/"+SID+"/reconnect",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({switch_next:true})});setTimeout(()=>attachMpegTs("/api/mpv/feed/"+SID),900)}
+async function recStart(){if(!SID)return;let r=await fetch("/api/mpv/"+SID+"/rec/start",{method:"POST"});let d=await r.json();if(d.success)osd("● Recording started (same connection)");else osd("❌ "+(d.error||"Rec failed"));pollStatus()}
+async function recPauseResume(){if(!SID)return;let act=REC_STATE==="paused"?"resume":"pause";await fetch("/api/mpv/"+SID+"/rec/"+act,{method:"POST"});osd(act==="pause"?"⏸ Recording Paused":"▶ Recording Resumed");pollStatus()}
+async function recStop(){if(!SID)return;let r=await fetch("/api/mpv/"+SID+"/rec/stop",{method:"POST"});let d=await r.json();osd("■ Recording Saved");if(d.dl_url){document.getElementById("saved_txt").innerText=`✅ Saved ${d.name} (${fmtMB(d.size)})`;document.getElementById("saved_dl").href=d.dl_url;document.getElementById("saved_pl").href=d.play_url;document.getElementById("saved_bar").style.display="flex"}pollStatus()}
+
+document.addEventListener("keydown",e=>{
+  if(e.target.tagName==="INPUT")return;
+  if(e.code==="Space"){e.preventDefault();togglePlay()}
+  else if(e.key==="m"||e.key==="M")toggleMute();
+  else if(e.key==="f"||e.key==="F")toggleFs();
+  else if(e.key==="i"||e.key==="I")toggleStats();
+  else if(e.key==="a"||e.key==="A")cycleAspect();
+  else if(e.key==="s"||e.key==="S")snapShot();
+  else if(e.key==="r"||e.key==="R")reconnectStream();
+  else if(e.key==="g"||e.key==="G")jumpLive();
+  else if(e.key==="ArrowUp"){vid.volume=Math.min(1,vid.volume+0.05);document.getElementById("vol").value=vid.volume;osd("Volume "+Math.round(vid.volume*100)+"%")}
+  else if(e.key==="ArrowDown"){vid.volume=Math.max(0,vid.volume-0.05);document.getElementById("vol").value=vid.volume;osd("Volume "+Math.round(vid.volume*100)+"%")}
+});
+window.addEventListener("beforeunload",()=>{if(SID && REC_STATE==="idle")navigator.sendBeacon("/api/mpv/"+SID+"/close")});
+const q=new URLSearchParams(window.location.search);
+if(q.get("url")) openStream(q.get("url"), q.get("headers")||"");
+bumpIdle();
+</script></body></html>"""
+
+@app.route('/mpv')
+def mpv_page():
+    if not _is_dash_authed():
+        return Response(LOGIN_HTML, mimetype='text/html', headers={'Content-Disposition': 'inline'})
+    return Response(MPV_HTML, mimetype='text/html', headers={'Content-Disposition': 'inline'})
 
 # =============================================================================
 # TELEGRAM BOT REMOTE CONTROLLER & MONITORING ALERTS
