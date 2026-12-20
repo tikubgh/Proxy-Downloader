@@ -524,19 +524,21 @@ exec_opt "Protecting SSH on ports 22 & 6522 (existing VPS password untouched, OO
 if command -v sshd &>/dev/null; then
     sudo mkdir -p /etc/ssh/sshd_config.d /run/sshd
     # Preserve existing VPS password (NEVER runs passwd/chpasswd)
-    # Remove any conflicting PasswordAuthentication no inside cloud-init drop-ins only after backup
+    # Remove any conflicting PasswordAuthentication no inside cloud-init drop-ins only
     for cf in /etc/ssh/sshd_config.d/*cloud-init*.conf /etc/ssh/sshd_config.d/*cloudimg*.conf; do
         [ -f "$cf" ] || continue
-        sudo sed -i -E "s/^[[:space:]]*PasswordAuthentication[[:space:]]+no/PasswordAuthentication yes/Ig; s/^[[:space:]]*KbdInteractiveAuthentication[[:space:]]+no/KbdInteractiveAuthentication yes/Ig" "$cf" 2>/dev/null || true
+        sudo sed -i -E "s/^[[:space:]]*PasswordAuthentication[[:space:]]+no/PasswordAuthentication yes/Ig; s/^[[:space:]]*PermitRootLogin[[:space:]]+(no|prohibit-password|without-password)/PermitRootLogin yes/Ig" "$cf" 2>/dev/null || true
     done
-    # Write high-priority drop-in ensuring both 22 & 6522 and password auth stay enabled
+    # Write high-priority drop-in: standard password auth (NOT keyboard-interactive loop) on 22 & 6522
     sudo tee /etc/ssh/sshd_config.d/00-keep-ssh-ports.conf > /dev/null << "SSHDCONF"
 Port 22
 Port 6522
+PubkeyAuthentication yes
 PasswordAuthentication yes
-KbdInteractiveAuthentication yes
+KbdInteractiveAuthentication no
 UsePAM yes
 PermitRootLogin yes
+MaxAuthTries 6
 SSHDCONF
     # Validate config BEFORE reloading — auto-rollback on any error so SSH can never break
     if sudo sshd -t 2>/dev/null; then
