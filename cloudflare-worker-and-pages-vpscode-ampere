@@ -5654,8 +5654,12 @@ def api_vpn_sstp_info():
     else:
         ca_url = f"http://{raw_ip}/api/vpn/sstp/cert.cer" if is_ipv4 else f"http://{srv_host}/api/vpn/sstp/cert.cer"
         cert_step = f'$f="$env:TEMP\\vps_sstp_ca.cer"; Invoke-WebRequest -UseBasicParsing -Uri "{ca_url}" -OutFile $f -TimeoutSec 12; '
+    u_b64 = base64.b64encode((SSTP_USER or '').encode('utf-8')).decode('ascii')
+    p_b64 = base64.b64encode((SSTP_PASS or '').encode('utf-8')).decode('ascii')
     ps_cmd = (
         f'$s="{srv_host}"; '
+        f'$u=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("{u_b64}")); '
+        f'$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("{p_b64}")); '
         'Write-Host "=== VPS SSTP VPN ===" -ForegroundColor Cyan; '
         'Write-Host "1. Connect SSTP"; '
         'Write-Host "2. Disconnect SSTP"; '
@@ -5665,13 +5669,40 @@ def api_vpn_sstp_info():
         'Write-Host "SSTP disconnected." -ForegroundColor Yellow '
         '} else { '
         + cert_step
-        + 'Import-Certificate -FilePath $f -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null; '
-        'New-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Sstpsvc\\Parameters" -Name "NoCertRevocationCheck" -Value 1 -PropertyType DWord -Force | Out-Null; '
-        'Restart-Service Sstpsvc -Force -ErrorAction SilentlyContinue; '
+        + 'try { Import-Certificate -FilePath $f -CertStoreLocation Cert:\\LocalMachine\\Root -ErrorAction Stop | Out-Null } catch {}; '
+        '$rk="HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Sstpsvc\\Parameters"; '
+        '$nc=(Get-ItemProperty -Path $rk -Name "NoCertRevocationCheck" -ErrorAction SilentlyContinue).NoCertRevocationCheck; '
+        'if($nc -ne 1){ try { New-ItemProperty -Path $rk -Name "NoCertRevocationCheck" -Value 1 -PropertyType DWord -Force -ErrorAction Stop | Out-Null } catch {} }; '
+        '$sv=Get-Service Sstpsvc -ErrorAction SilentlyContinue; '
+        'if($sv -and $sv.Status -eq "Stopped"){ Start-Service Sstpsvc -ErrorAction SilentlyContinue; $sv=Get-Service Sstpsvc -ErrorAction SilentlyContinue }; '
+        'if(-not $sv -or $sv.Status -ne "StopPending"){ Start-Service RasMan -ErrorAction SilentlyContinue; rasdial "VPS-SSTP" /disconnect 2>$null | Out-Null }; '
         'Remove-VpnConnection -Name "VPS-SSTP" -AllUserConnection -Force -ErrorAction SilentlyContinue; '
         'Remove-VpnConnection -Name "VPS-SSTP" -Force -ErrorAction SilentlyContinue; '
-        'try { Add-VpnConnection -Name "VPS-SSTP" -ServerAddress $s -TunnelType Sstp -EncryptionLevel Required -AuthenticationMethod MSChapv2 -SplitTunneling:$false -AllUserConnection -Force -ErrorAction Stop } catch { Add-VpnConnection -Name "VPS-SSTP" -ServerAddress $s -TunnelType Sstp -EncryptionLevel Required -AuthenticationMethod MSChapv2 -SplitTunneling:$false -Force }; '
-        f'rasdial "VPS-SSTP" "{SSTP_USER}" "{SSTP_PASS}" '
+        'Add-VpnConnection -Name "VPS-SSTP" -ServerAddress $s -TunnelType Sstp -EncryptionLevel Optional -AuthenticationMethod MSChapv2 -SplitTunneling:$false -RememberCredential -Force -ErrorAction Stop; '
+        '$pbk="$env:APPDATA\\Microsoft\\Network\\Connections\\Pbk\\rasphone.pbk"; '
+        'if(Test-Path $pbk){ '
+        '$raw=Get-Content -Raw $pbk; '
+        '$raw=[regex]::Replace($raw,\'(?ms)^(\\[VPS-SSTP\\]\\r?\\n)(.*?)(?=^\\[|\\z)\',{param($m) $b=$m.Groups[2].Value.TrimEnd("`r","`n")+"`r`n"; foreach($kv in @(@("PreviewUserPw","0"),@("PreviewDomain","0"),@("CacheCredentials","1"))){ if($b -match "(?m)^$($kv[0])="){$b=[regex]::Replace($b,"(?m)^$($kv[0])=[^\\r\\n]*","$($kv[0])=$($kv[1])")}else{$b+="$($kv[0])=$($kv[1])`r`n"} } $m.Groups[1].Value+$b+"`r`n"}); '
+        'Set-Content -Path $pbk -Value $raw -NoNewline -Encoding ASCII '
+        '}; '
+        'if(-not ("VpsRasCred" -as [type])){ Add-Type -TypeDefinition \'using System;using System.Runtime.InteropServices;public class VpsRasCred{[StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]public struct RASCREDENTIALSW{public uint dwSize;public uint dwMask;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=257)]public string szUserName;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=257)]public string szPassword;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=16)]public string szDomain;}[DllImport("rasapi32.dll",CharSet=CharSet.Unicode,EntryPoint="RasSetCredentialsW")]public static extern uint RasSetCredentials(string pbk,string entry,ref RASCREDENTIALSW creds,bool clear);[DllImport("rasapi32.dll",CharSet=CharSet.Unicode,EntryPoint="RasGetCredentialsW")]public static extern uint RasGetCredentials(string pbk,string entry,ref RASCREDENTIALSW creds);}\' }; '
+        '$c=New-Object VpsRasCred+RASCREDENTIALSW; '
+        '$c.dwSize=[uint32][Runtime.InteropServices.Marshal]::SizeOf([type]"VpsRasCred+RASCREDENTIALSW"); '
+        '$c.dwMask=[uint32]3; '
+        '$c.szUserName=$u; '
+        '$c.szPassword=$p; '
+        '$c.szDomain=""; '
+        '$rc=[VpsRasCred]::RasSetCredentials($pbk,"VPS-SSTP",[ref]$c,$false); '
+        '$g=New-Object VpsRasCred+RASCREDENTIALSW; '
+        '$g.dwSize=$c.dwSize; '
+        '$g.dwMask=[uint32]7; '
+        '$grc=[VpsRasCred]::RasGetCredentials($pbk,"VPS-SSTP",[ref]$g); '
+        '$pwOk=([bool]$g.szPassword -and $g.szPassword.Length -gt 0); '
+        'Write-Host ("Saved SSTP credentials (setRc={0}, getRc={1}, mask={2}, user={3}, pwSaved={4})" -f $rc,$grc,$g.dwMask,$g.szUserName,$pwOk) -ForegroundColor $(if($rc -eq 0 -and $pwOk){"Green"}else{"Red"}); '
+        'Stop-Process -Name SystemSettings -Force -ErrorAction SilentlyContinue; '
+        'Start-Sleep -Milliseconds 500; '
+        'Start-Process "ms-settings:network-vpn"; '
+        'if($sv -and $sv.Status -eq "StopPending"){ Write-Host "NOTE: Sstpsvc is stuck in StopPending." -ForegroundColor Yellow } else { rasdial "VPS-SSTP" $u $p } '
         '}'
     )
     return jsonify({
@@ -5685,7 +5716,7 @@ def api_vpn_sstp_info():
         'ca_ready': has_ca,
         'cert_url': '/api/vpn/sstp/cert.cer',
         'ps_cmd': ps_cmd,
-        'note': f'Matches cert CN/SAN ({srv_host} + {raw_ip}), embeds the Root CA directly in Base64, and asks:\n  1. Connect SSTP\n  2. Disconnect SSTP\n• Uses -AllUserConnection so VPS-SSTP also appears inside Windows 11 Settings → Network & internet → VPN (with Connect/Disconnect buttons)!\n• Admin PowerShell: paste the 1-line command above → type 1 to connect or 2 to disconnect.'
+        'note': f'Matches cert CN/SAN ({srv_host} + {raw_ip}), embeds the Root CA in Base64, creates a per-user VPS-SSTP profile (EncryptionLevel=Optional, removes any stale AllUser VPS-SSTP), saves & verifies credentials via RasSetCredentialsW/RasGetCredentialsW (dwMask=3, PreviewUserPw=0, CacheCredentials=1 — no sign-in dialog), refreshes Windows 11 Settings immediately (no reboot needed), and asks:\n  1. Connect SSTP\n  2. Disconnect SSTP\n• Paste the 1-line command in PowerShell (Admin on first run to install Root CA) → type 1 to create/connect or 2 to disconnect.'
     })
 
 @app.route('/api/vpn/sstp_action', methods=['POST'])
