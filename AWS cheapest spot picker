@@ -10,3 +10,681 @@ DNS optimised two option installer =
 R=ap-south-1; printf "1) Stop & delete all previous instances and related resources\n2) Delete previous instances and create a new IPv6-only instance\n"; read -r -p "Select option [1 or 2]: " ACT; if [[ "$ACT" != "1" && "$ACT" != "2" ]]; then echo "Cancelled"; else GO=1; if [ "$ACT" = "2" ]; then read -r -p "Set SSH Password: " P; if [ -z "$P" ]; then echo "Cancelled"; GO=0; else read -r -p "Arch [Enter=Auto cheapest incl t4g.nano, x=x86 only]: " A; fi; fi; if [ "$GO" = "1" ]; then read -r -p "Cleanup Scope [Enter=AutoCloudShell-* only, all=ALL Mumbai EC2s+orphan disks+EIPs]: " CLN; echo "=== 1. STOPPING & DELETING PREVIOUS RESOURCES ==="; ACCT=$(aws sts get-caller-identity --query Account --output text 2>/dev/null); BK="acs-dl-${ACCT}-${R}"; OLD_VPCS=$(aws ec2 describe-vpcs --region $R --filters 'Name=tag:Name,Values=AutoCloudShell-*' --query 'Vpcs[].VpcId' --output text 2>/dev/null | tr '\t' '\n' | grep '^vpc-' | sort -u); if [[ "${CLN,,}" == "all" ]]; then OLD_IDS=$(aws ec2 describe-instances --region $R --filters Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null | tr '\t' '\n' | grep '^i-' | sort -u); else OLD_IDS=$( (for V in $OLD_VPCS; do aws ec2 describe-instances --region $R --filters Name=vpc-id,Values="$V" Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null; done; aws ec2 describe-instances --region $R --filters 'Name=key-name,Values=AutoCloudShellKey-*' Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null; aws ec2 describe-instances --region $R --filters 'Name=tag:Name,Values=AutoCloudShell-*' Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null; aws ec2 describe-instances --region $R --filters 'Name=instance.group-name,Values=AutoCloudShellSecurity-*' Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null) | tr '\t' '\n' | grep '^i-' | sort -u ); fi; if [ -n "$OLD_IDS" ]; then echo "Stopping & terminating EC2s: $(echo $OLD_IDS)"; aws ec2 terminate-instances --region $R --instance-ids $OLD_IDS >/dev/null 2>&1 || true; aws ec2 wait instance-terminated --region $R --instance-ids $OLD_IDS 2>/dev/null || true; else echo "No matching EC2 instances found."; fi; for V in $OLD_VPCS; do OLD_EICES=$(aws ec2 describe-instance-connect-endpoints --region $R --filters Name=vpc-id,Values="$V" --query 'InstanceConnectEndpoints[?State!=`delete-complete`].InstanceConnectEndpointId' --output text 2>/dev/null | tr '\t' '\n' | grep '^eice-' | sort -u); for E in $OLD_EICES; do echo "Deleting EICE: $E"; aws ec2 delete-instance-connect-endpoint --region $R --instance-connect-endpoint-id "$E" >/dev/null 2>&1 || true; done; for E in $OLD_EICES; do for i in $(seq 1 24); do ES=$(aws ec2 describe-instance-connect-endpoints --region $R --instance-connect-endpoint-ids "$E" --query 'InstanceConnectEndpoints[0].State' --output text 2>/dev/null); [ -z "$ES" ] || [ "$ES" = "None" ] || [ "$ES" = "delete-complete" ] && break; sleep 5; done; done; for SGX in $(aws ec2 describe-security-groups --region $R --filters Name=vpc-id,Values="$V" --query 'SecurityGroups[?GroupName!=`default`].GroupId' --output text 2>/dev/null | tr '\t' '\n' | grep '^sg-'); do for i in 1 2 3; do aws ec2 delete-security-group --region $R --group-id "$SGX" >/dev/null 2>&1 && break; sleep 4; done; done; for SUBX in $(aws ec2 describe-subnets --region $R --filters Name=vpc-id,Values="$V" --query 'Subnets[].SubnetId' --output text 2>/dev/null | tr '\t' '\n' | grep '^subnet-'); do for i in 1 2 3; do aws ec2 delete-subnet --region $R --subnet-id "$SUBX" >/dev/null 2>&1 && break; sleep 4; done; done; for IGWX in $(aws ec2 describe-internet-gateways --region $R --filters Name=attachment.vpc-id,Values="$V" --query 'InternetGateways[].InternetGatewayId' --output text 2>/dev/null | tr '\t' '\n' | grep '^igw-'); do aws ec2 detach-internet-gateway --region $R --internet-gateway-id "$IGWX" --vpc-id "$V" >/dev/null 2>&1 || true; aws ec2 delete-internet-gateway --region $R --internet-gateway-id "$IGWX" >/dev/null 2>&1 || true; done; for RTX in $(aws ec2 describe-route-tables --region $R --filters Name=vpc-id,Values="$V" --query 'RouteTables[?!(Associations[?Main==`true`])].RouteTableId' --output text 2>/dev/null | tr '\t' '\n' | grep '^rtb-'); do aws ec2 delete-route-table --region $R --route-table-id "$RTX" >/dev/null 2>&1 || true; done; for i in 1 2 3; do aws ec2 delete-vpc --region $R --vpc-id "$V" >/dev/null 2>&1 && { echo "Deleted VPC: $V"; break; }; sleep 4; done; done; for SGX in $(aws ec2 describe-security-groups --region $R --filters 'Name=group-name,Values=AutoCloudShellSecurity-*' --query 'SecurityGroups[].GroupId' --output text 2>/dev/null | tr '\t' '\n' | grep '^sg-'); do aws ec2 delete-security-group --region $R --group-id "$SGX" >/dev/null 2>&1 || true; done; for K in $(aws ec2 describe-key-pairs --region $R --filters 'Name=key-name,Values=AutoCloudShellKey-*' --query 'KeyPairs[].KeyName' --output text 2>/dev/null | tr '\t' '\n' | grep '^AutoCloudShellKey-'); do aws ec2 delete-key-pair --region $R --key-name "$K" >/dev/null 2>&1 || true; done; if [[ "${CLN,,}" == "all" ]]; then for VOLX in $(aws ec2 describe-volumes --region $R --filters Name=status,Values=available --query 'Volumes[].VolumeId' --output text 2>/dev/null | tr '\t' '\n' | grep '^vol-'); do aws ec2 delete-volume --region $R --volume-id "$VOLX" >/dev/null 2>&1 || true; done; for EIPX in $(aws ec2 describe-addresses --region $R --query 'Addresses[?!AssociationId].AllocationId' --output text 2>/dev/null | tr '\t' '\n' | grep '^eipalloc-'); do aws ec2 release-address --region $R --allocation-id "$EIPX" >/dev/null 2>&1 || true; done; fi; rm -f "$HOME"/termius_AutoCloudShell* "$HOME"/AutoCloudShellKey-*.pem /tmp/u.sh /tmp/ke /tmp/ve; [ -n "$ACCT" ] && aws s3 rm "s3://$BK/" --recursive >/dev/null 2>&1 || true; if [ "$ACT" = "1" ]; then RC=$(aws ec2 describe-instances --region $R --filters Name=instance-state-name,Values=pending,running,stopping,stopped --query 'length(Reservations[].Instances[])' --output text | awk 'NR==1{print $1}'); VC=$(aws ec2 describe-vpcs --region $R --filters 'Name=tag:Name,Values=AutoCloudShell-*' --query 'length(Vpcs)' --output text | awk 'NR==1{print $1}'); EI=$(aws ec2 describe-addresses --region $R --query 'length(Addresses)' --output text | awk 'NR==1{print $1}'); OP=$(aws ec2 describe-volumes --region $R --filters Name=status,Values=available --query 'length(Volumes)' --output text | awk 'NR==1{print $1}'); printf "\n=== CLEANUP COMPLETE (NO NEW INSTANCE CREATED) ===\nRemaining EC2s: %s | AutoCloudShell VPCs: %s | EIPs: %s | Unattached Disks: %s\n" "$RC" "$VC" "$EI" "$OP"; else echo "=== 2. BUILDING FRESH IPv6-ONLY SETUP + FREE IPv4 BRIDGE ==="; VN=$(aws ec2 describe-vpcs --region $R --filters 'Name=tag:Name,Values=AutoCloudShell-*' --query 'Vpcs[].Tags[?Key==`Name`].Value[]' --output text 2>/dev/null | tr '\t ' '\n' | awk -F- '/^AutoCloudShell-[0-9]+$/{if($2>m)m=$2} END{print m+1}'); VNAME="AutoCloudShell-$VN"; SN=$(aws ec2 describe-security-groups --region $R --filters 'Name=group-name,Values=AutoCloudShellSecurity-*' --query 'SecurityGroups[].GroupName' --output text 2>/dev/null | tr '\t ' '\n' | awk -F- '/^AutoCloudShellSecurity-[0-9]+$/{if($2>m)m=$2} END{print m+1}'); SGNAME="AutoCloudShellSecurity-$SN"; KN=$(aws ec2 describe-key-pairs --region $R --filters 'Name=key-name,Values=AutoCloudShellKey-*' --query 'KeyPairs[].KeyName' --output text 2>/dev/null | tr '\t ' '\n' | awk -F- '/^AutoCloudShellKey-[0-9]+$/{if($2>m)m=$2} END{print m+1}'); KEY="AutoCloudShellKey-$KN"; KEYFILE="$HOME/${KEY}.pem"; aws ec2 create-key-pair --region $R --key-name "$KEY" --key-type rsa --query 'KeyMaterial' --output text > "$KEYFILE" 2>/tmp/ke && chmod 600 "$KEYFILE"; if [ ! -s "$KEYFILE" ]; then echo "ERROR: Key create failed: $(cat /tmp/ke)"; else echo "Created Key: $KEY ($KEYFILE)"; aws ec2 enable-serial-console-access --region $R >/dev/null 2>&1 || true; PROF=EC2-SSM-Role; ROLE=$(aws iam get-instance-profile --instance-profile-name "$PROF" --query 'InstanceProfile.Roles[0].RoleName' --output text 2>/dev/null); if [ -z "$ROLE" ] || [ "$ROLE" = "None" ]; then ROLE=EC2-SSM-Role; aws iam create-role --role-name "$ROLE" --assume-role-policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}' >/dev/null 2>&1 || true; aws iam create-instance-profile --instance-profile-name "$PROF" >/dev/null 2>&1 || true; aws iam add-role-to-instance-profile --instance-profile-name "$PROF" --role-name "$ROLE" >/dev/null 2>&1 || true; sleep 12; fi; aws iam attach-role-policy --role-name "$ROLE" --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore >/dev/null 2>&1 || true; VPCCIDR="10.$(((VN%200)+10)).0.0/16"; VPC=$(aws ec2 create-vpc --region $R --cidr-block "$VPCCIDR" --amazon-provided-ipv6-cidr-block --tag-specifications "ResourceType=vpc,Tags=[{Key=Name,Value=$VNAME}]" --query 'Vpc.VpcId' --output text 2>/tmp/ve); if [[ ! "$VPC" =~ ^vpc- ]]; then echo "ERROR: VPC create failed: $(cat /tmp/ve)"; else echo "Created VPC: $VNAME ($VPC)"; aws ec2 modify-vpc-attribute --region $R --vpc-id "$VPC" --enable-dns-support '{"Value":true}'; aws ec2 modify-vpc-attribute --region $R --vpc-id "$VPC" --enable-dns-hostnames '{"Value":true}'; VPC6=""; for i in $(seq 1 15); do VPC6=$(aws ec2 describe-vpcs --region $R --vpc-ids "$VPC" | jq -r '.Vpcs[0].Ipv6CidrBlockAssociationSet[]? | select(.Ipv6CidrBlockState.State=="associated") | .Ipv6CidrBlock' | head -n1); [ -n "$VPC6" ] && break; sleep 2; done; IGW=$(aws ec2 create-internet-gateway --region $R --tag-specifications "ResourceType=internet-gateway,Tags=[{Key=Name,Value=${VNAME}-igw}]" --query 'InternetGateway.InternetGatewayId' --output text); aws ec2 attach-internet-gateway --region $R --vpc-id "$VPC" --internet-gateway-id "$IGW"; RT=$(aws ec2 describe-route-tables --region $R --filters Name=vpc-id,Values="$VPC" Name=association.main,Values=true --query 'RouteTables[0].RouteTableId' --output text); aws ec2 create-tags --region $R --resources "$RT" --tags "Key=Name,Value=${VNAME}-rt"; aws ec2 create-route --region $R --route-table-id "$RT" --destination-ipv6-cidr-block ::/0 --gateway-id "$IGW" >/dev/null; aws ec2 create-route --region $R --route-table-id "$RT" --destination-cidr-block 0.0.0.0/0 --gateway-id "$IGW" >/dev/null; NACL=$(aws ec2 describe-network-acls --region $R --filters Name=vpc-id,Values="$VPC" Name=default,Values=true --query 'NetworkAcls[0].NetworkAclId' --output text); aws ec2 create-network-acl-entry --region $R --network-acl-id "$NACL" --rule-number 101 --protocol -1 --rule-action allow --ingress --ipv6-cidr-block ::/0 >/dev/null 2>&1 || true; aws ec2 create-network-acl-entry --region $R --network-acl-id "$NACL" --rule-number 101 --protocol -1 --rule-action allow --egress --ipv6-cidr-block ::/0 >/dev/null 2>&1 || true; AZS=$(aws ec2 describe-availability-zones --region $R --filters Name=state,Values=available Name=zone-type,Values=availability-zone --query 'AvailabilityZones[].ZoneName' --output text); while read -r AZ C4 C6; do S=$(aws ec2 create-subnet --region $R --vpc-id "$VPC" --availability-zone "$AZ" --cidr-block "$C4" --ipv6-cidr-block "$C6" --tag-specifications "ResourceType=subnet,Tags=[{Key=Name,Value=${VNAME}-${AZ}}]" --query 'Subnet.SubnetId' --output text); aws ec2 modify-subnet-attribute --region $R --subnet-id "$S" --no-map-public-ip-on-launch; aws ec2 modify-subnet-attribute --region $R --subnet-id "$S" --assign-ipv6-address-on-creation; echo "Created Subnet: ${VNAME}-${AZ} ($S | $C6 | PubIPv4:OFF | AutoIPv6:ON)"; done < <(python3 -c 'import sys,ipaddress; v6=list(ipaddress.IPv6Network(sys.argv[1]).subnets(new_prefix=64)); v4=list(ipaddress.IPv4Network(sys.argv[2]).subnets(new_prefix=24)); [print(az,v4[i],v6[i]) for i,az in enumerate(sys.argv[3].split())]' "$VPC6" "$VPCCIDR" "$AZS"); SG=$(aws ec2 create-security-group --region $R --group-name "$SGNAME" --description "AutoCloudShell all IPv4+IPv6 in/out" --vpc-id "$VPC" --tag-specifications "ResourceType=security-group,Tags=[{Key=Name,Value=$SGNAME}]" --query 'GroupId' --output text); aws ec2 authorize-security-group-ingress --region $R --group-id "$SG" --ip-permissions '[{"IpProtocol":"-1","Ipv6Ranges":[{"CidrIpv6":"::/0","Description":"All IPv6 In"}]}]' >/dev/null 2>&1 || true; aws ec2 authorize-security-group-ingress --region $R --group-id "$SG" --ip-permissions '[{"IpProtocol":"-1","IpRanges":[{"CidrIp":"0.0.0.0/0","Description":"All IPv4 In"}]}]' >/dev/null 2>&1 || true; aws ec2 authorize-security-group-egress --region $R --group-id "$SG" --ip-permissions '[{"IpProtocol":"-1","Ipv6Ranges":[{"CidrIpv6":"::/0","Description":"All IPv6 Out"}]}]' >/dev/null 2>&1 || true; aws ec2 authorize-security-group-egress --region $R --group-id "$SG" --ip-permissions '[{"IpProtocol":"-1","IpRanges":[{"CidrIp":"0.0.0.0/0","Description":"All IPv4 Out"}]}]' >/dev/null 2>&1 || true; echo "Created SG: $SGNAME ($SG | All IPv4+IPv6 In/Out)"; IFS=$'\t' read -r AMI_X RD_X < <(aws ec2 describe-images --region $R --owners 136693071363 --filters Name=name,Values='debian-13-amd64-*' Name=architecture,Values=x86_64 Name=state,Values=available --query 'sort_by(Images,&CreationDate)[-1].[ImageId,RootDeviceName]' --output text); if [[ "${A,,}" == "x" ]]; then TYPES="t3a.nano t3.nano t3a.micro t3.micro"; AMI_A=""; RD_A=""; else TYPES="t4g.nano t3a.nano t3.nano t4g.micro t3a.micro t3.micro"; IFS=$'\t' read -r AMI_A RD_A < <(aws ec2 describe-images --region $R --owners 136693071363 --filters Name=name,Values='debian-13-arm64-*' Name=architecture,Values=arm64 Name=state,Values=available --query 'sort_by(Images,&CreationDate)[-1].[ImageId,RootDeviceName]' --output text); fi; B=$(printf '%s' "$P"|base64 -w0); printf '#!/bin/bash\nP=$(echo %s|base64 -d)\nprintf "admin:%%s\\nroot:%%s\\n" "$P" "$P"|chpasswd\nprintf "PasswordAuthentication yes\\nKbdInteractiveAuthentication yes\\nPermitRootLogin yes\\nUseDNS no\\nGSSAPIAuthentication no\\nClientAliveInterval 60\\nClientAliveCountMax 3\\n">/etc/ssh/sshd_config.d/00-pass.conf\nsystemctl restart ssh\nprintf "net.core.default_qdisc=fq\\nnet.ipv4.tcp_congestion_control=bbr\\nnet.ipv6.conf.all.disable_ipv6=0\\nnet.ipv6.conf.default.disable_ipv6=0\\nnet.ipv6.conf.all.accept_ra=2\\n">/etc/sysctl.d/99-bbr-v6.conf\nsysctl --system >/dev/null 2>&1\nsystemctl disable --now systemd-resolved >/dev/null 2>&1 || true\nchattr -i /etc/resolv.conf 2>/dev/null || true\nrm -f /etc/resolv.conf\nprintf "nameserver 2a00:1098:2c::1\\nnameserver 2a01:4f9:c010:3f02::1\\nnameserver 2a01:4f8:c2c:123f::1\\n">/etc/resolv.conf\nchattr +i /etc/resolv.conf 2>/dev/null || true\nfor i in 1 2 3 4 5 6;do ip -6 route show default|grep -q default && break;sleep 2;done\nAOK=0\nfor i in 1 2 3 4 5;do apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq vnstat curl >/dev/null 2>&1 && AOK=1 && break;sleep 5;done\nsystemctl enable --now vnstat >/dev/null 2>&1 || true\nDA=$(dpkg --print-architecture)\nS1="https://s3.dualstack.ap-south-1.amazonaws.com/amazon-ssm-ap-south-1/latest/debian_${DA}/amazon-ssm-agent.deb"\nS2="https://s3.dualstack.us-east-1.amazonaws.com/ec2-downloads-windows/SSMAgent/latest/debian_${DA}/amazon-ssm-agent.deb"\nfor i in 1 2 3 4;do (curl -6 -fsSL --max-time 20 "$S1" -o /tmp/ssm.deb || curl -6 -fsSL --max-time 20 "$S2" -o /tmp/ssm.deb) && break;sleep 4;done\ndpkg -i /tmp/ssm.deb >/dev/null 2>&1 || true\nmkdir -p /etc/amazon/ssm\necho \047{"Agent":{"Region":"ap-south-1","UseDualStackEndpoint":true}}\047 >/etc/amazon/ssm/amazon-ssm-agent.json\nsystemctl enable amazon-ssm-agent >/dev/null 2>&1 || true\nsystemctl restart amazon-ssm-agent >/dev/null 2>&1 || true\nEU="http://archive.ubuntu.com/ubuntu/pool/main/e/ec2-instance-connect/"\nED=$(curl -6 -fsSL --max-time 12 "$EU" 2>/dev/null | grep -oE \047ec2-instance-connect_[0-9][^"]*all\\.deb\047 | sort -V | tail -n1)\n[ -z "$ED" ] && ED="ec2-instance-connect_1.1.17-0ubuntu1_all.deb"\nfor i in 1 2 3;do curl -6 -fsSL --max-time 15 "${EU}${ED}" -o /tmp/eic.deb && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /tmp/eic.deb >/dev/null 2>&1 && break;sleep 3;done\nsystemctl restart ssh >/dev/null 2>&1 || true\nMA=$(uname -m)\nBU="https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-${MA}-unknown-linux-musl.tar.gz"\nfor i in 1 2 3;do curl -6 -fsSL --max-time 20 "$BU" -o /tmp/bore.tgz && tar -xzf /tmp/bore.tgz -C /usr/local/bin && chmod +x /usr/local/bin/bore && break;sleep 3;done\ncat <<\047BS\047>/usr/local/bin/ipv4-bridge.sh\n#!/bin/bash\nrm -f /var/log/bridge.log\nif [ -x /usr/local/bin/bore ] && [ ! -f /etc/use-pinggy ]; then\n  exec stdbuf -oL -eL /usr/local/bin/bore local 22 --local-host 127.0.0.1 --to bore.pub >>/var/log/bridge.log 2>&1\nelse\n  exec stdbuf -oL -eL ssh -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -p 443 -R0:127.0.0.1:22 tcp@free.pinggy.io </dev/null >>/var/log/bridge.log 2>&1\nfi\nBS\nchmod +x /usr/local/bin/ipv4-bridge.sh\ncat <<\047SV\047>/etc/systemd/system/ipv4-bridge.service\n[Unit]\nDescription=Free IPv4-to-IPv6 SSH Bridge\nAfter=network-online.target ssh.service\nWants=network-online.target\n[Service]\nExecStart=/usr/local/bin/ipv4-bridge.sh\nRestart=always\nRestartSec=5\n[Install]\nWantedBy=multi-user.target\nSV\nsystemctl daemon-reload\nsystemctl enable --now ipv4-bridge >/dev/null 2>&1 || true\nBR=""\nfor i in 1 2 3 4 5 6 7 8 9 10;do BR=$(grep -oE \047bore\\.pub:[0-9]+\047 /var/log/bridge.log 2>/dev/null | tail -n1); [ -n "$BR" ] && break; sleep 2; done\nif [ -z "$BR" ]; then\n  touch /etc/use-pinggy\n  systemctl restart ipv4-bridge >/dev/null 2>&1 || true\n  for i in 1 2 3 4 5 6 7 8 9 10;do BR=$(grep -oE \047[a-z0-9.-]+\\.pinggy\\.[a-z]+:[0-9]+\047 /var/log/bridge.log 2>/dev/null | tail -n1); [ -n "$BR" ] && break; sleep 2; done\nfi\ncat <<\047M\047>/etc/profile.d/99-vps-dash.sh\ncase $- in *i*) ;; *) return ;; esac\nIF=$(ip -6 route show default 2>/dev/null|awk \047{print $5;exit}\047)\nTX=$(vnstat -i "$IF" --oneline b 2>/dev/null|awk -F\047;\047 \047$10~/^[0-9]+$/{printf "%%.2f",$10/1e9}\047)\n[ -z "$TX" ] && [ -n "$IF" ] && TX=$(awk \047{printf "%%.2f",$1/1e9}\047 /sys/class/net/$IF/statistics/tx_bytes 2>/dev/null)\nRM=$(free -m|awk \047/Mem:/{printf "%%d/%%dMB (Avail %%dMB)",$3,$2,$7}\047)\nDK=$(df -h /|awk \047NR==2{printf "%%s/%%s (Free %%s)",$3,$2,$4}\047)\nUP=$(uptime -p 2>/dev/null|sed \047s/^up //\047)\nBE=$(grep -oE \047(bore\\.pub|[a-z0-9.-]+\\.pinggy\\.[a-z]+):[0-9]+\047 /var/log/bridge.log 2>/dev/null|tail -n1)\necho "======================================================"\necho " RAM: $RM | Disk: $DK"\necho " Up : ${UP:-0m} | Outbound: ${TX:-0.00} / 100.00 GB"\necho " IPv4 Bridge: ${BE:-checking}"\necho "======================================================"\nM\nV6=$(ping -6 -c1 -W4 2606:4700:4700::1111 >/dev/null 2>&1 && echo OK || echo FAIL)\nN64=$(curl -6 -fsI --max-time 8 https://github.com >/dev/null 2>&1 && echo OK || echo FAIL)\nBBR=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)\nSM=$(systemctl is-active amazon-ssm-agent 2>/dev/null || echo inactive)\nEC=$(dpkg -s ec2-instance-connect >/dev/null 2>&1 && echo OK || echo FAIL)\necho "LIVE""_READY_DONE|apt=$AOK|v6=$V6|nat64=$N64|bbr=$BBR|ssm=$SM|eic=$EC|br=${BR:-NONE:0}">/dev/console 2>/dev/null\n' "$B">/tmp/u.sh; for i in 1 2 3 4 5; do SUBJ=$(aws ec2 describe-subnets --region $R --filters Name=vpc-id,Values=$VPC Name=ipv6-cidr-block-association.state,Values=associated --query 'Subnets[].[AvailabilityZone,SubnetId]' --output json); [ "$SUBJ" != "[]" ] && break; sleep 2; done; SPOTJ=$(aws ec2 describe-spot-price-history --region $R --instance-types $TYPES --product-descriptions "Linux/UNIX" --start-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --output json); ID=""; while read -r T AZ S PR; do if [[ "$T" == t4g.* ]]; then AMI="$AMI_A"; RD="$RD_A"; ARCH="arm64"; else AMI="$AMI_X"; RD="$RD_X"; ARCH="x86_64"; fi; [[ -z "$AMI" || "$AMI" == "None" ]] && continue; echo "Trying $T ($ARCH) in $AZ @ \$$PR/hr (IPv6-only)..."; O=$(aws ec2 run-instances --region $R --count 1 --image-id "$AMI" --instance-type "$T" --key-name "$KEY" --iam-instance-profile "Name=$PROF" --metadata-options 'HttpEndpoint=enabled,HttpTokens=required,HttpProtocolIpv6=enabled' --credit-specification CpuCredits=standard --instance-initiated-shutdown-behavior terminate --instance-market-options '{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"one-time","InstanceInterruptionBehavior":"terminate"}}' --block-device-mappings "[{\"DeviceName\":\"$RD\",\"Ebs\":{\"VolumeSize\":8,\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]" --network-interfaces "[{\"DeviceIndex\":0,\"SubnetId\":\"$S\",\"Groups\":[\"$SG\"],\"AssociatePublicIpAddress\":false,\"Ipv6AddressCount\":1}]" --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$VNAME}]" --user-data file:///tmp/u.sh --query 'Instances[0].InstanceId' --output text 2>/dev/null); if [[ "$O" =~ ^i-[0-9a-f]+$ ]]; then ID="$O"; TYPE="$T"; ZONE="$AZ"; LARCH="$ARCH"; LSUB="$S"; break; fi; done < <(python3 -c 'import sys,json; subs=dict(json.loads(sys.argv[1])); hist=json.loads(sys.argv[2]).get("SpotPriceHistory",[]); types=sys.argv[3].split(); lat={}; [lat.update({(h["InstanceType"],h["AvailabilityZone"]):(h["Timestamp"],float(h["SpotPrice"]))}) for h in sorted(hist,key=lambda x:x["Timestamp"]) if h["AvailabilityZone"] in subs]; rows=sorted((lat.get((t,az),(None,9.9999))[1],types.index(t),t,az,sub) for t in types for az,sub in subs.items()); [print(f"{t} {az} {sub} {p:.6f}") for p,_,t,az,sub in rows]' "$SUBJ" "$SPOTJ" "$TYPES"); rm -f /tmp/u.sh; if [ -z "$ID" ]; then echo "ERROR: All Spot attempts failed"; else EICE=$(aws ec2 create-instance-connect-endpoint --region $R --subnet-id "$LSUB" --security-group-ids "$SG" --no-preserve-client-ip --tag-specifications "ResourceType=instance-connect-endpoint,Tags=[{Key=Name,Value=${VNAME}-eice}]" --query 'InstanceConnectEndpoint.InstanceConnectEndpointId' --output text 2>/dev/null); echo "Booting $ID ($TYPE / $LARCH in $ZONE) + EICE (${EICE:-none})... installing apt + SSM + EIC + NAT64 + Free IPv4 Bridge"; aws ec2 wait instance-running --region $R --instance-ids "$ID"; RES=""; for i in $(seq 1 70); do RES=$(aws ec2 get-console-output --region $R --instance-id "$ID" --latest --query Output --output text 2>/dev/null | grep -o 'LIVE_READY_DONE|[^[:space:]]*' | tr -d '\r' | tail -n1); [ -n "$RES" ] && break; sleep 5; done; SSMST="Pending"; for i in $(seq 1 18); do SSMST=$(aws ssm describe-instance-information --region $R --filters Key=InstanceIds,Values="$ID" --query 'InstanceInformationList[0].PingStatus' --output text 2>/dev/null); [ "$SSMST" = "Online" ] && break; sleep 5; done; EICEST="None"; if [ -n "$EICE" ] && [ "$EICE" != "None" ]; then for i in $(seq 1 18); do EICEST=$(aws ec2 describe-instance-connect-endpoints --region $R --instance-connect-endpoint-ids "$EICE" --query 'InstanceConnectEndpoints[0].State' --output text 2>/dev/null); [ "$EICEST" = "create-complete" ] || [ "$EICEST" = "create-failed" ] && break; sleep 8; done; fi; IFS=$'\t' read -r IP6 PRIV PUB4 VOL < <(aws ec2 describe-instances --region $R --instance-ids "$ID" --query 'Reservations[0].Instances[0].[NetworkInterfaces[0].Ipv6Addresses[0].Ipv6Address,PrivateIpAddress,PublicIpAddress,BlockDeviceMappings[0].Ebs.VolumeId]' --output text | head -n1); CRED=$(aws ec2 describe-instance-credit-specification --region $R --instance-ids "$ID" --query 'InstanceCreditSpecifications[0].CpuCredits' --output text 2>/dev/null | awk 'NR==1{print $1}'); LSPOT=$(aws ec2 describe-spot-price-history --region $R --instance-types "$TYPE" --availability-zone "$ZONE" --product-descriptions "Linux/UNIX" --max-results 1 --no-paginate --query 'SpotPriceHistory[0].SpotPrice' --output text | awk 'NR==1{print $1}'); RUNCNT=$(aws ec2 describe-instances --region $R --filters Name=instance-state-name,Values=running --query 'length(Reservations[].Instances[])' --output text | awk 'NR==1{print $1}'); EIPS=$(aws ec2 describe-addresses --region $R --query 'length(Addresses)' --output text | awk 'NR==1{print $1}'); ORPH=$(aws ec2 describe-volumes --region $R --filters Name=status,Values=available --query 'length(Volumes)' --output text | awk 'NR==1{print $1}'); VPCCNT=$(aws ec2 describe-vpcs --region $R --query 'length(Vpcs)' --output text | awk 'NR==1{print $1}'); BR_EP=$(echo "$RES" | grep -oE 'br=[^|]+' | cut -d= -f2); BR_HOST=${BR_EP%:*}; BR_PORT=${BR_EP##*:}; BR_IP4=$(python3 -c 'import sys,socket; h=sys.argv[1]; print(socket.gethostbyname(h) if h and h not in ("NONE","None") else "")' "$BR_HOST" 2>/dev/null); CSVF="$HOME/termius_${VNAME}.csv"; CFGF="$HOME/termius_${VNAME}_ssh_config"; ZIPF="$HOME/termius_${VNAME}_bundle.zip"; python3 -c 'import sys,csv,zipfile,os; vn,typ,bip,bpt,ip6,p,key,kf,csvf,cfgf,zipf=sys.argv[1:]; hb=bool(bip) and bpt.isdigit() and int(bpt)>0; h6=ip6 not in ("","None"); rows=[["Groups","Label","Tags","Hostname/IP","Protocol","Port","Username","Password"]]+([["AWS-Mumbai",f"{vn}-{typ}-IPv4Bridge-admin","aws,debian13,freeipv4,nodns",bip,"ssh",bpt,"admin",p],["AWS-Mumbai",f"{vn}-{typ}-IPv4Bridge-root","aws,debian13,freeipv4,nodns",bip,"ssh",bpt,"root",p]] if hb else [])+([["AWS-Mumbai",f"{vn}-{typ}-IPv6-admin","aws,debian13,ipv6,nodns",ip6,"ssh","22","admin",p],["AWS-Mumbai",f"{vn}-{typ}-IPv6-root","aws,debian13,ipv6,nodns",ip6,"ssh","22","root",p]] if h6 else []); cfg=(f"Host {vn}-ipv4-admin\n  HostName {bip}\n  Port {bpt}\n  AddressFamily inet\n  User admin\n  IdentityFile ~/.ssh/{key}.pem\n  StrictHostKeyChecking accept-new\n  ServerAliveInterval 60\n\nHost {vn}-ipv4-root\n  HostName {bip}\n  Port {bpt}\n  AddressFamily inet\n  User root\n  IdentityFile ~/.ssh/{key}.pem\n  StrictHostKeyChecking accept-new\n  ServerAliveInterval 60\n\n" if hb else "")+(f"Host {vn}-ipv6-admin\n  HostName {ip6}\n  Port 22\n  AddressFamily inet6\n  User admin\n  IdentityFile ~/.ssh/{key}.pem\n  StrictHostKeyChecking accept-new\n  ServerAliveInterval 60\n\nHost {vn}-ipv6-root\n  HostName {ip6}\n  Port 22\n  AddressFamily inet6\n  User root\n  IdentityFile ~/.ssh/{key}.pem\n  StrictHostKeyChecking accept-new\n  ServerAliveInterval 60\n" if h6 else ""); f=open(csvf,"w",newline=""); csv.writer(f).writerows(rows); f.close(); f=open(cfgf,"w"); f.write(cfg); f.close(); z=zipfile.ZipFile(zipf,"w",zipfile.ZIP_DEFLATED); [z.write(fp,os.path.basename(fp)) for fp in (csvf,cfgf,kf) if os.path.exists(fp)]; z.close()' "$VNAME" "$TYPE" "$BR_IP4" "$BR_PORT" "$IP6" "$P" "$KEY" "$KEYFILE" "$CSVF" "$CFGF" "$ZIPF"; URL_CSV=""; URL_ZIP=""; if [ -n "$ACCT" ]; then aws s3api head-bucket --bucket "$BK" >/dev/null 2>&1 || { aws s3api create-bucket --bucket "$BK" --region $R --create-bucket-configuration LocationConstraint=$R >/dev/null 2>&1 && aws s3api put-public-access-block --bucket "$BK" --region $R --public-access-block-configuration "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true" >/dev/null 2>&1 && aws s3api put-bucket-lifecycle-configuration --bucket "$BK" --region $R --lifecycle-configuration '{"Rules":[{"ID":"del1d","Status":"Enabled","Filter":{},"Expiration":{"Days":1}}]}' >/dev/null 2>&1; }; aws s3 cp "$CSVF" "s3://$BK/termius_${VNAME}.csv" --region $R --content-type "text/csv" --content-disposition "attachment; filename=termius_${VNAME}.csv" >/dev/null 2>&1 && URL_CSV=$(aws s3 presign "s3://$BK/termius_${VNAME}.csv" --region $R --expires-in 600 2>/dev/null); aws s3 cp "$ZIPF" "s3://$BK/termius_${VNAME}_bundle.zip" --region $R --content-type "application/zip" --content-disposition "attachment; filename=termius_${VNAME}_bundle.zip" >/dev/null 2>&1 && URL_ZIP=$(aws s3 presign "s3://$BK/termius_${VNAME}_bundle.zip" --region $R --expires-in 600 2>/dev/null); fi; python3 -c 'import sys,os; id,typ,arch,az,ip6,priv,pub4,p,cred,spot,res,vname,vpc,vpc6,sgname,sg,key,kf,eice,eicest,ssmst,rc,ei,op,vc,r,ucsv,uzip,csvf,cfgf,zipf,bhost,bip,bpt=sys.argv[1:]; f=lambda s:float(s) if s.replace(".","",1).isdigit() else 0.0; n=lambda s:int(s) if s.isdigit() else 0; sp=f(spot); comp=sp*720; disk=8*0.0912; subtot=comp+disk; gst=subtot*0.18; sm=ssmst if ssmst and ssmst!="None" else "Pending"; hb=bool(bip) and bpt.isdigit() and int(bpt)>0; st="INSTANCE READY LIVE ("+res.split("|",1)[1].replace("|"," | ")+")" if "|" in res else "INSTANCE RUNNING (boot finalizing)"; print(f"\n=== {st} ==="); print(f"VPC/SG   : {vname} ({vpc}, {vpc6}) | {sgname} ({sg})"); print(f"Instance : {id} ({typ} {arch} Spot in {az}) | CPU: {cred} | PubIPv4: {pub4} ($0.00)"); print("\n=== FREE IPv4 BRIDGE (AIRTEL IPv4 + ZERO DNS - USE IN TERMIUS & BITVISE) ==="); print(f"Host     : {bip}   (via {bhost} -> IPv6-only AWS)" if hb else "Host     : Bridge still starting - check via SSM: cat /var/log/bridge.log"); print(f"Port     : {bpt}" if hb else "Port     : Pending"); print("Username : admin  (or root)"); print(f"Password : {p}"); print(f"Direct   : ssh -4 -p {bpt} admin@{bip}" if hb else "Direct   : Pending"); print(f"IPv6 Dir : {ip6} (Port 22 - for 5G/IPv6)"); print("\n=== TERMIUS IMPORT FILES (RAW IPv4+PORT - ZERO DNS NEEDED) ==="); print(f"CSV Link : {ucsv}" if ucsv else "CSV Link : Use Copy-Paste CSV below"); print(f"ZIP Link : {uzip}" if uzip else "ZIP Link : Use CloudShell Download"); print(f"CloudShell Download -> Actions > Download file: {os.path.basename(csvf)} | {os.path.basename(cfgf)} | {os.path.basename(kf)} | {os.path.basename(zipf)}"); print("\n=== ALL 4 AWS WEB CONSOLE CONNECT OPTIONS ==="); print(f"1. EC2 Instance Connect : Select EICE={eice} [{eicest}] (user: admin)"); print(f"   URL: https://{r}.console.aws.amazon.com/ec2/home?region={r}#ConnectToInstance:instanceId={id}"); print(f"2. IAM Session Manager  : Status={sm}"); print(f"   URL: https://{r}.console.aws.amazon.com/systems-manager/session-manager/{id}?region={r}"); print(f"   CLI: aws ssm start-session --region {r} --target {id}"); print(f"3. SSH Tunnel (CloudShell): ssh -i ~/{key}.pem -o StrictHostKeyChecking=no -o ProxyCommand=\"aws ec2-instance-connect open-tunnel --region {r} --instance-id {id} --instance-connect-endpoint-id {eice} --private-ip-address {priv} --remote-port 22\" admin@{id}"); print("4. EC2 Serial Console   : Enabled -> EC2 Connect > EC2 Serial Console > admin/root + password"); print("\n=== 30-DAY BILL & LEAK AUDIT ($0 AWS IPv4 + 100 GB FREE OUTBOUND) ==="); print(f"Compute  : ${sp:.4f}/hr x 720 hrs = ${comp:.4f} | Disk (8GB gp3): ${disk:.4f} | PubIPv4: $0.00"); print(f"TOTAL    : ${subtot:.2f} USD pre-tax | ${subtot+gst:.2f} USD with 18% GST | Outbound (100 GB Free): $0.00"); print(f"Audit    : Running EC2s={n(rc)} | EIPs={n(ei)} | Unattached Disks={n(op)} | VPCs={n(vc)}/5"); print("WARN: Extra EC2s, EIPs, or unattached disks bill separately!" if (n(rc)>1 or n(ei)>0 or n(op)>0) else "OK: Clean account (no leaks).")' "$ID" "$TYPE" "$LARCH" "$ZONE" "$IP6" "$PRIV" "$PUB4" "$P" "$CRED" "$LSPOT" "$RES" "$VNAME" "$VPC" "$VPC6" "$SGNAME" "$SG" "$KEY" "$KEYFILE" "$EICE" "$EICEST" "$SSMST" "$RUNCNT" "$EIPS" "$ORPH" "$VPCCNT" "$R" "$URL_CSV" "$URL_ZIP" "$CSVF" "$CFGF" "$ZIPF" "$BR_HOST" "$BR_IP4" "$BR_PORT"; printf "\n=== NO-DNS DIRECT COPY-PASTE TERMIUS CSV (Save as termius.csv) ===\n"; cat "$CSVF"; printf "\n=== NO-DNS DIRECT COPY-PASTE SSH_CONFIG ===\n"; cat "$CFGF"; fi; fi; fi; fi; fi; fi
 
 
+------------------------Relay Server from ipv4 to ipv6=------------------------------------------
+aic mumbai 1st =
+cat << 'EOF' > ~/relay-setup.sh
+#!/bin/bash
+RPORT=65223
+S=""
+[ "$(id -u)" -ne 0 ] && S=sudo
+
+command -v curl >/dev/null 2>&1 || ($S apt-get update -qq &&$S DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl >/dev/null 2>&1)
+
+# 1. Auto-detect Public IPv4 (ignoring private 10.x/192.168.x NAT IPs)
+PUBIP=""
+for u in https://api.ipify.org https://ipv4.icanhazip.com https://ifconfig.me https://v4.ident.me; do
+  ip=$(curl -4 -fsS --max-time 5 "$u" 2>/dev/null | tr -d '\r\n ')
+  if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && [[ ! "$ip" =~ ^(10\.|127\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.) ]]; then
+    PUBIP="$ip"
+    break
+  fi
+done
+[ -z "$PUBIP" ] && read -r -p "Auto-detect failed. Enter this VPS Public IPv4: " PUBIP </dev/tty
+
+# 2. Auto-detect SSH user & active SSH port
+if [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != "root" ]; then
+  RUSER="$SUDO_USER"
+elif id debian >/dev/null 2>&1; then
+  RUSER=debian
+elif id ubuntu >/dev/null 2>&1; then
+  RUSER=ubuntu
+else
+  RUSER=root
+fi
+RHOME=$(getent passwd "$RUSER" | cut -d: -f6)
+SSHPORT=$($S sshd -T 2>/dev/null | awk '/^port /{if($2!=22){print $2;f=1;exit} p=$2} END{if(!f) print (p?p:22)}')
+[ -z "$SSHPORT" ] && SSHPORT=22
+
+# 3. Enable SSH reverse-tunnel forwarding
+EXTRA=""
+[ "$RUSER" = "root" ] && EXTRA="PermitRootLogin prohibit-password\n"
+printf "AllowTcpForwarding yes\nGatewayPorts yes\nPubkeyAuthentication yes\nClientAliveInterval 30\nClientAliveCountMax 3\n%b" "$EXTRA" \
+  | $S tee /etc/ssh/sshd_config.d/00-bridge.conf >/dev/null
+$S systemctl reload ssh 2>/dev/null \vert{}\vert{}$S systemctl reload sshd 2>/dev/null || true
+
+# 4. Open tunnel port 65223 persistently across reboots (nftables bonding + ufw + firewalld + iptables)
+cat << FW | $S tee /usr/local/bin/aws-bridge-fw.sh >/dev/null
+#!/bin/bash
+P=$RPORT
+if command -v nft >/dev/null 2>&1 && nft list chain inet bonding input >/dev/null 2>&1; then
+  nft list chain inet bonding input | grep -q "\$P" || nft insert rule inet bonding input tcp dport \$P accept
+fi
+if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+  ufw allow \${P}/tcp >/dev/null
+fi
+if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active -q firewalld; then
+  firewall-cmd --permanent --add-port=\${P}/tcp >/dev/null && firewall-cmd --reload >/dev/null
+fi
+if command -v iptables >/dev/null 2>&1; then
+  iptables -C INPUT -p tcp --dport \$P -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport \$P -j ACCEPT
+fi
+FW
+$S chmod +x /usr/local/bin/aws-bridge-fw.sh
+$S /usr/local/bin/aws-bridge-fw.sh
+
+cat << UNIT | $S tee /etc/systemd/system/aws-bridge-fw.service >/dev/null
+[Unit]
+Description=Keep AWS Bridge Port $RPORT Open
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/aws-bridge-fw.sh
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+cat << TIMER | $S tee /etc/systemd/system/aws-bridge-fw.timer >/dev/null
+[Unit]
+Description=Re-verify AWS Bridge Port $RPORT
+[Timer]
+OnBootSec=25s
+OnUnitActiveSec=5m
+Unit=aws-bridge-fw.service
+[Install]
+WantedBy=timers.target
+TIMER
+$S systemctl daemon-reload$S systemctl enable --now aws-bridge-fw.service aws-bridge-fw.timer >/dev/null 2>&1
+
+# 5. Create (or rotate with ROTATE=1) Ed25519 tunnel key
+$S mkdir -p "$RHOME/.ssh"
+if ! $S test -f "$RHOME/.ssh/aws_rev_key" \vert{}\vert{} [ "${ROTATE:-0}" = "1" ]; then
+  if $S test -f "$RHOME/.ssh/aws_rev_key.pub" && $S test -f "$RHOME/.ssh/authorized_keys"; then
+    OLD=$($S cat "$RHOME/.ssh/aws_rev_key.pub")
+    $S grep -vF "$OLD" "$RHOME/.ssh/authorized_keys" \vert{} $S tee "$RHOME/.ssh/authorized_keys.tmp" >/dev/null || true
+    $S mv "$RHOME/.ssh/authorized_keys.tmp" "$RHOME/.ssh/authorized_keys"
+  fi
+  $S rm -f "$RHOME/.ssh/aws_rev_key" "$RHOME/.ssh/aws_rev_key.pub"
+  $S ssh-keygen -t ed25519 -N "" -f "$RHOME/.ssh/aws_rev_key" >/dev/null
+fi
+PUB=$($S cat "$RHOME/.ssh/aws_rev_key.pub")
+$S grep -qF "$PUB" "$RHOME/.ssh/authorized_keys" 2>/dev/null || echo "$PUB" \vert{} $S tee -a "$RHOME/.ssh/authorized_keys" >/dev/null
+$S chown -R "$RUSER:$RUSER" "$RHOME/.ssh"
+$S chmod 700 "$RHOME/.ssh"
+$S chmod 600 "$RHOME/.ssh/authorized_keys" "$RHOME/.ssh/aws_rev_key"
+
+K64=$($S base64 -w0 "$RHOME/.ssh/aws_rev_key")
+DHOST="${PUBIP//./-}.sslip.io"
+TOKEN="${PUBIP}|${SSHPORT}\vert{}${RPORT}|${RUSER}\vert{}${K64}"
+
+cat << OUT
+
+============================================================
+ STEP 1 COMPLETE ON THIS RELAY VPS!
+============================================================
+ Auto-Detected IPv4 : $PUBIP
+ Active SSH Port    : $SSHPORT
+ Tunnel Port Open   : $RPORT  (User:$RUSER)
+------------------------------------------------------------
+ NEXT STEP -> GO TO AWS CLOUDSHELL (ap-south-1):
+   1. Copy the single-line RELAY TOKEN below.
+   2. Open AWS CloudShell (Mumbai / ap-south-1).
+   3. Paste Script 2 (or run: bash ~/aws-setup.sh).
+   4. Paste this RELAY TOKEN when prompted.
+============================================================
+
+RELAY TOKEN (copy this entire single line):
+$TOKEN
+
+------------------------------------------------------------
+ (ONLY if you kept an OLD AWS server and only replaced THIS VPS,
+  paste this 1 line inside that existing AWS server instead:)
+------------------------------------------------------------
+sudo bash -c 'mkdir -p /root/.ssh && echo $K64 \vert{} base64 -d >/root/.ssh/mumbai_rev.key && chmod 600 /root/.ssh/mumbai_rev.key; T=$DHOST; getent ahosts "\$T" | grep -q : || T=${PUBIP}.nip.io; echo ${PUBIP}:${RPORT} >/etc/ipv4-bridge-endpoint; printf "[Unit]\nDescription=Reverse SSH Bridge\nAfter=network-online.target ssh.service\nWants=network-online.target\n[Service]\nExecStart=/usr/bin/ssh -6 -N -i /root/.ssh/mumbai_rev.key -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -p ${SSHPORT} -R 0.0.0.0:${RPORT}:[::1]:22${RUSER}@%s\nRestart=always\nRestartSec=5\n[Install]\nWantedBy=multi-user.target\n" "\$T" >/etc/systemd/system/ipv4-bridge.service && systemctl daemon-reload && systemctl enable --now ipv4-bridge && systemctl restart ipv4-bridge && sleep 3 && systemctl is-active ipv4-bridge'
+
+OUT
+EOF
+chmod +x ~/relay-setup.sh && bash ~/relay-setup.sh
+
+
+-----------------------------------------------------------awss servevr--------------------------------------------------------------------
+
+cat << 'EOF' > ~/aws-setup.sh
+#!/bin/bash
+R="ap-south-1"
+
+awsc() {
+  local o i
+  for i in 1 2 3; do
+    o=$(aws "$@" 2>/tmp/awse) && { printf '%s' "$o"; return 0; }
+    grep -qE 'RequestExpired|500|container-role|ExpiredToken|Throttling' /tmp/awse || break
+    sleep 3
+  done
+  return 1
+}
+
+if ! ACCT=$(awsc sts get-caller-identity --query Account --output text); then
+  echo "ERROR: AWS CloudShell session expired ($(head -n1 /tmp/awse))."
+  echo "Fix: Refresh AWS Console or click Actions -> Restart AWS CloudShell, then run: bash ~/aws-setup.sh"
+  exit 1
+fi
+
+echo "============================================================"
+echo " AWS IPv6-ONLY SERVER MANAGER (Mumbai: $R)"
+echo "============================================================"
+echo " 1) Stop & delete all previous instances and related resources"
+echo " 2) Delete previous instances and create a NEW IPv6-only server"
+echo "============================================================"
+read -r -p "Select option [1 or 2]: " ACT </dev/tty
+if [[ "$ACT" != "1" && "$ACT" != "2" ]]; then
+  echo "Cancelled."
+  exit 0
+fi
+
+RTOK=""
+if [ "$ACT" = "2" ]; then
+  read -r -p "Set SSH Password: " P </dev/tty
+  if [ -z "$P" ]; then echo "Cancelled."; exit 0; fi
+  read -r -p "CPU Arch [Enter = Auto cheapest incl t4g.nano, x = x86 only]: " A </dev/tty
+  read -r -p "Paste RELAY TOKEN from Step 1 [or press Enter for free bore.pub]: " RTOK </dev/tty
+fi
+read -r -p "Cleanup Scope [Enter = AutoCloudShell-* only, all = ALL Mumbai EC2s+disks+EIPs]: " CLN </dev/tty
+
+echo ""
+echo "=== [1/4] STOPPING & DELETING PREVIOUS RESOURCES ==="
+BK="acs-dl-${ACCT}-${R}"
+OLD_VPCS=$(awsc ec2 describe-vpcs --region $R --filters 'Name=tag:Name,Values=AutoCloudShell-*' --query 'Vpcs[].VpcId' --output text | tr '\t' '\n' | grep '^vpc-' | sort -u)
+
+if [[ "${CLN,,}" == "all" ]]; then
+  OLD_IDS=$(awsc ec2 describe-instances --region $R --filters Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text | tr '\t' '\n' | grep '^i-' | sort -u)
+else
+  OLD_IDS=$( (
+    for V in $OLD_VPCS; do
+      awsc ec2 describe-instances --region $R --filters Name=vpc-id,Values="$V" Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text; echo ""
+    done
+    awsc ec2 describe-instances --region $R --filters 'Name=key-name,Values=AutoCloudShellKey-*' Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text; echo ""
+    awsc ec2 describe-instances --region $R --filters 'Name=tag:Name,Values=AutoCloudShell-*' Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text; echo ""
+    awsc ec2 describe-instances --region $R --filters 'Name=instance.group-name,Values=AutoCloudShellSecurity-*' Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text
+  ) | tr '\t' '\n' | grep '^i-' | sort -u )
+fi
+
+if [ -n "$OLD_IDS" ]; then
+  echo "Terminating old EC2s: $(echo $OLD_IDS)"
+  aws ec2 terminate-instances --region $R --instance-ids $OLD_IDS >/dev/null 2>&1 || true
+  aws ec2 wait instance-terminated --region $R --instance-ids $OLD_IDS 2>/dev/null || true
+else
+  echo "No matching old EC2 instances found."
+fi
+
+for V in $OLD_VPCS; do
+  OLD_EICES=$(awsc ec2 describe-instance-connect-endpoints --region $R --filters Name=vpc-id,Values="$V" --query 'InstanceConnectEndpoints[?State!=`delete-complete`].InstanceConnectEndpointId' --output text | tr '\t' '\n' | grep '^eice-' | sort -u)
+  for E in $OLD_EICES; do
+    echo "Deleting old EICE: $E"
+    aws ec2 delete-instance-connect-endpoint --region $R --instance-connect-endpoint-id "$E" >/dev/null 2>&1 || true
+  done
+  for E in $OLD_EICES; do
+    for i in $(seq 1 24); do
+      ES=$(awsc ec2 describe-instance-connect-endpoints --region $R --instance-connect-endpoint-ids "$E" --query 'InstanceConnectEndpoints[0].State' --output text)
+      [ -z "$ES" ] || [ "$ES" = "None" ] || [ "$ES" = "delete-complete" ] && break
+      sleep 5
+    done
+  done
+  for SGX in $(awsc ec2 describe-security-groups --region $R --filters Name=vpc-id,Values="$V" --query 'SecurityGroups[?GroupName!=`default`].GroupId' --output text | tr '\t' '\n' | grep '^sg-'); do
+    for i in 1 2 3; do aws ec2 delete-security-group --region $R --group-id "$SGX" >/dev/null 2>&1 && break; sleep 4; done
+  done
+  for SUBX in $(awsc ec2 describe-subnets --region $R --filters Name=vpc-id,Values="$V" --query 'Subnets[].SubnetId' --output text | tr '\t' '\n' | grep '^subnet-'); do
+    for i in 1 2 3; do aws ec2 delete-subnet --region $R --subnet-id "$SUBX" >/dev/null 2>&1 && break; sleep 4; done
+  done
+  for IGWX in $(awsc ec2 describe-internet-gateways --region $R --filters Name=attachment.vpc-id,Values="$V" --query 'InternetGateways[].InternetGatewayId' --output text | tr '\t' '\n' | grep '^igw-'); do
+    aws ec2 detach-internet-gateway --region $R --internet-gateway-id "$IGWX" --vpc-id "$V" >/dev/null 2>&1 || true
+    aws ec2 delete-internet-gateway --region $R --internet-gateway-id "$IGWX" >/dev/null 2>&1 || true
+  done
+  for RTX in $(awsc ec2 describe-route-tables --region $R --filters Name=vpc-id,Values="$V" --query 'RouteTables[?!(Associations[?Main==`true`])].RouteTableId' --output text | tr '\t' '\n' | grep '^rtb-'); do
+    aws ec2 delete-route-table --region $R --route-table-id "$RTX" >/dev/null 2>&1 || true
+  done
+  for i in 1 2 3; do
+    aws ec2 delete-vpc --region $R --vpc-id "$V" >/dev/null 2>&1 && { echo "Deleted old VPC: $V"; break; }
+    sleep 4
+  done
+done
+
+for SGX in $(awsc ec2 describe-security-groups --region $R --filters 'Name=group-name,Values=AutoCloudShellSecurity-*' --query 'SecurityGroups[].GroupId' --output text | tr '\t' '\n' | grep '^sg-'); do
+  aws ec2 delete-security-group --region $R --group-id "$SGX" >/dev/null 2>&1 || true
+done
+for K in $(awsc ec2 describe-key-pairs --region $R --filters 'Name=key-name,Values=AutoCloudShellKey-*' --query 'KeyPairs[].KeyName' --output text | tr '\t' '\n' | grep '^AutoCloudShellKey-'); do
+  aws ec2 delete-key-pair --region $R --key-name "$K" >/dev/null 2>&1 || true
+done
+if [[ "${CLN,,}" == "all" ]]; then
+  for VOLX in $(awsc ec2 describe-volumes --region $R --filters Name=status,Values=available --query 'Volumes[].VolumeId' --output text | tr '\t' '\n' | grep '^vol-'); do
+    aws ec2 delete-volume --region $R --volume-id "$VOLX" >/dev/null 2>&1 || true
+  done
+  for EIPX in $(awsc ec2 describe-addresses --region $R --query 'Addresses[?!AssociationId].AllocationId' --output text | tr '\t' '\n' | grep '^eipalloc-'); do
+    aws ec2 release-address --region $R --allocation-id "$EIPX" >/dev/null 2>&1 || true
+  done
+fi
+rm -f "$HOME"/termius_AutoCloudShell* "$HOME"/AutoCloudShellKey-*.pem /tmp/u.sh /tmp/re /tmp/awse
+aws s3 rm "s3://$BK/" --recursive >/dev/null 2>&1 || true
+
+if [ "$ACT" = "1" ]; then
+  RC=$(awsc ec2 describe-instances --region $R --filters Name=instance-state-name,Values=pending,running,stopping,stopped --query 'length(Reservations[].Instances[])' --output text | awk 'NR==1{print $1}')
+  VC=$(awsc ec2 describe-vpcs --region $R --filters 'Name=tag:Name,Values=AutoCloudShell-*' --query 'length(Vpcs)' --output text | awk 'NR==1{print $1}')
+  EI=$(awsc ec2 describe-addresses --region $R --query 'length(Addresses)' --output text | awk 'NR==1{print $1}')
+  OP=$(awsc ec2 describe-volumes --region $R --filters Name=status,Values=available --query 'length(Volumes)' --output text | awk 'NR==1{print $1}')
+  printf "\n=== CLEANUP COMPLETE (NO NEW INSTANCE CREATED) ===\nRemaining EC2s: %s | AutoCloudShell VPCs: %s | EIPs: %s | Unattached Disks: %s\n" "${RC:-0}" "${VC:-0}" "${EI:-0}" "${OP:-0}"
+  exit 0
+fi
+
+# Parse Relay Token from Step 1
+R_MODE="bore"; R_IP=""; R_SSH=""; R_PORT=""; R_USER=""; R_K64=""
+RTOK=$(printf '%s' "$RTOK" | tr -d ' \r\n')
+if [ -n "$RTOK" ]; then
+  IFS='|' read -r R_IP R_SSH R_PORT R_USER R_K64 <<< "$RTOK"
+  if [ -n "$R_IP" ] && [ -n "$R_SSH" ] && [ -n "$R_PORT" ] && [ -n "$R_USER" ] && [ -n "$R_K64" ]; then
+    R_MODE="relay"
+    echo "Bridge Mode: Private Relay VPS (${R_IP}:${R_PORT} via SSH ${R_SSH})"
+  else
+    echo "WARN: Invalid token format - using free bore.pub fallback."
+  fi
+else
+  echo "Bridge Mode: Free bore.pub / Pinggy fallback."
+fi
+
+echo ""
+echo "=== [2/4] CREATING FRESH VPC, SUBNETS, SECURITY GROUP & KEY ==="
+VN=$(awsc ec2 describe-vpcs --region $R --filters 'Name=tag:Name,Values=AutoCloudShell-*' --query 'Vpcs[].Tags[?Key==`Name`].Value[]' --output text | tr '\t ' '\n' | awk -F- '/^AutoCloudShell-[0-9]+$/{if($2>m)m=$2} END{print m+1}')
+VNAME="AutoCloudShell-$VN"
+SN=$(awsc ec2 describe-security-groups --region $R --filters 'Name=group-name,Values=AutoCloudShellSecurity-*' --query 'SecurityGroups[].GroupName' --output text | tr '\t ' '\n' | awk -F- '/^AutoCloudShellSecurity-[0-9]+$/{if($2>m)m=$2} END{print m+1}')
+SGNAME="AutoCloudShellSecurity-$SN"
+KN=$(awsc ec2 describe-key-pairs --region $R --filters 'Name=key-name,Values=AutoCloudShellKey-*' --query 'KeyPairs[].KeyName' --output text | tr '\t ' '\n' | awk -F- '/^AutoCloudShellKey-[0-9]+$/{if($2>m)m=$2} END{print m+1}')
+KEY="AutoCloudShellKey-$KN"
+KEYFILE="$HOME/${KEY}.pem"
+
+awsc ec2 create-key-pair --region $R --key-name "$KEY" --key-type rsa --query 'KeyMaterial' --output text > "$KEYFILE" && printf '\n' >> "$KEYFILE" && chmod 600 "$KEYFILE"
+if [ ! -s "$KEYFILE" ]; then echo "ERROR: Key create failed: $(head -n3 /tmp/awse)"; exit 1; fi
+echo "Created Key: $KEY"
+
+aws ec2 enable-serial-console-access --region $R >/dev/null 2>&1 || true
+PROF="EC2-SSM-Role"
+ROLE=$(awsc iam get-instance-profile --instance-profile-name "$PROF" --query 'InstanceProfile.Roles[0].RoleName' --output text)
+if [ -z "$ROLE" ] || [ "$ROLE" = "None" ]; then
+  ROLE="EC2-SSM-Role"
+  aws iam create-role --role-name "$ROLE" --assume-role-policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}' >/dev/null 2>&1 || true
+  aws iam create-instance-profile --instance-profile-name "$PROF" >/dev/null 2>&1 || true
+  aws iam add-role-to-instance-profile --instance-profile-name "$PROF" --role-name "$ROLE" >/dev/null 2>&1 || true
+  sleep 12
+fi
+aws iam attach-role-policy --role-name "$ROLE" --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore >/dev/null 2>&1 || true
+
+VPCCIDR="10.$(((VN%200)+10)).0.0/16"
+VPC=$(awsc ec2 create-vpc --region $R --cidr-block "$VPCCIDR" --amazon-provided-ipv6-cidr-block --tag-specifications "ResourceType=vpc,Tags=[{Key=Name,Value=$VNAME}]" --query 'Vpc.VpcId' --output text)
+if [[ ! "$VPC" =~ ^vpc- ]]; then echo "ERROR: VPC create failed: $(head -n3 /tmp/awse)"; exit 1; fi
+echo "Created VPC: $VNAME ($VPC)"
+
+aws ec2 modify-vpc-attribute --region $R --vpc-id "$VPC" --enable-dns-support '{"Value":true}'
+aws ec2 modify-vpc-attribute --region $R --vpc-id "$VPC" --enable-dns-hostnames '{"Value":true}'
+
+VPC6=""
+for i in $(seq 1 15); do
+  VPC6=$(awsc ec2 describe-vpcs --region $R --vpc-ids "$VPC" | jq -r '.Vpcs[0].Ipv6CidrBlockAssociationSet[]? | select(.Ipv6CidrBlockState.State=="associated") | .Ipv6CidrBlock' 2>/dev/null | head -n1)
+  [ -n "$VPC6" ] && break
+  sleep 2
+done
+if [ -z "$VPC6" ]; then echo "ERROR: IPv6 CIDR not assigned to VPC."; exit 1; fi
+
+IGW=$(awsc ec2 create-internet-gateway --region $R --tag-specifications "ResourceType=internet-gateway,Tags=[{Key=Name,Value=${VNAME}-igw}]" --query 'InternetGateway.InternetGatewayId' --output text)
+aws ec2 attach-internet-gateway --region $R --vpc-id "$VPC" --internet-gateway-id "$IGW"
+RT=$(awsc ec2 describe-route-tables --region $R --filters Name=vpc-id,Values="$VPC" Name=association.main,Values=true --query 'RouteTables[0].RouteTableId' --output text)
+aws ec2 create-tags --region $R --resources "$RT" --tags "Key=Name,Value=${VNAME}-rt"
+aws ec2 create-route --region $R --route-table-id "$RT" --destination-ipv6-cidr-block ::/0 --gateway-id "$IGW" >/dev/null
+aws ec2 create-route --region $R --route-table-id "$RT" --destination-cidr-block 0.0.0.0/0 --gateway-id "$IGW" >/dev/null
+
+NACL=$(awsc ec2 describe-network-acls --region $R --filters Name=vpc-id,Values="$VPC" Name=default,Values=true --query 'NetworkAcls[0].NetworkAclId' --output text)
+aws ec2 create-network-acl-entry --region $R --network-acl-id "$NACL" --rule-number 101 --protocol -1 --rule-action allow --ingress --ipv6-cidr-block ::/0 >/dev/null 2>&1 || true
+aws ec2 create-network-acl-entry --region $R --network-acl-id "$NACL" --rule-number 101 --protocol -1 --rule-action allow --egress --ipv6-cidr-block ::/0 >/dev/null 2>&1 || true
+
+AZS=$(awsc ec2 describe-availability-zones --region $R --filters Name=state,Values=available Name=zone-type,Values=availability-zone --query 'AvailabilityZones[].ZoneName' --output text)
+while read -r AZ C4 C6; do
+  S=$(awsc ec2 create-subnet --region $R --vpc-id "$VPC" --availability-zone "$AZ" --cidr-block "$C4" --ipv6-cidr-block "$C6" --tag-specifications "ResourceType=subnet,Tags=[{Key=Name,Value=${VNAME}-${AZ}}]" --query 'Subnet.SubnetId' --output text)
+  aws ec2 modify-subnet-attribute --region $R --subnet-id "$S" --no-map-public-ip-on-launch
+  aws ec2 modify-subnet-attribute --region $R --subnet-id "$S" --assign-ipv6-address-on-creation
+  echo "Created Subnet: ${VNAME}-${AZ} ($S | PubIPv4:OFF | AutoIPv6:ON)"
+done < <(python3 - "$VPC6" "$VPCCIDR" "$AZS" << 'PY'
+import sys, ipaddress
+v6 = list(ipaddress.IPv6Network(sys.argv[1]).subnets(new_prefix=64))
+v4 = list(ipaddress.IPv4Network(sys.argv[2]).subnets(new_prefix=24))
+for i, az in enumerate(sys.argv[3].split()):
+    print(az, v4[i], v6[i])
+PY
+)
+
+SG=$(awsc ec2 create-security-group --region $R --group-name "$SGNAME" --description "AutoCloudShell all IPv4+IPv6 in/out" --vpc-id "$VPC" --tag-specifications "ResourceType=security-group,Tags=[{Key=Name,Value=$SGNAME}]" --query 'GroupId' --output text)
+aws ec2 authorize-security-group-ingress --region $R --group-id "$SG" --ip-permissions '[{"IpProtocol":"-1","Ipv6Ranges":[{"CidrIpv6":"::/0","Description":"All IPv6 In"}]}]' >/dev/null 2>&1 || true
+aws ec2 authorize-security-group-ingress --region $R --group-id "$SG" --ip-permissions '[{"IpProtocol":"-1","IpRanges":[{"CidrIp":"0.0.0.0/0","Description":"All IPv4 In"}]}]' >/dev/null 2>&1 || true
+aws ec2 authorize-security-group-egress --region $R --group-id "$SG" --ip-permissions '[{"IpProtocol":"-1","Ipv6Ranges":[{"CidrIpv6":"::/0","Description":"All IPv6 Out"}]}]' >/dev/null 2>&1 || true
+aws ec2 authorize-security-group-egress --region $R --group-id "$SG" --ip-permissions '[{"IpProtocol":"-1","IpRanges":[{"CidrIp":"0.0.0.0/0","Description":"All IPv4 Out"}]}]' >/dev/null 2>&1 || true
+echo "Created SG: $SGNAME ($SG)"
+
+echo ""
+echo "=== [3/4] LAUNCHING CHEAPEST IPv6-ONLY DEBIAN 13 SPOT SERVER ==="
+IFS=$'\t' read -r AMI_X RD_X < <(awsc ec2 describe-images --region $R --owners 136693071363 --filters Name=name,Values='debian-13-amd64-*' Name=architecture,Values=x86_64 Name=state,Values=available --query 'sort_by(Images,&CreationDate)[-1].[ImageId,RootDeviceName]' --output text)
+if [[ "${A,,}" == "x" ]]; then
+  TYPES="t3a.nano t3.nano t3a.micro t3.micro"; AMI_A=""; RD_A=""
+else
+  TYPES="t4g.nano t3a.nano t3.nano t4g.micro t3a.micro t3.micro"
+  IFS=$'\t' read -r AMI_A RD_A < <(awsc ec2 describe-images --region $R --owners 136693071363 --filters Name=name,Values='debian-13-arm64-*' Name=architecture,Values=arm64 Name=state,Values=available --query 'sort_by(Images,&CreationDate)[-1].[ImageId,RootDeviceName]' --output text)
+fi
+if [[ ! "$AMI_X" =~ ^ami- ]] && [[ ! "$AMI_A" =~ ^ami- ]]; then echo "ERROR: Debian 13 AMI lookup failed."; exit 1; fi
+
+# Build EC2 user-data boot script
+B=$(printf '%s' "$P" | base64 -w0)
+cat << UHEAD > /tmp/u.sh
+#!/bin/bash
+P=\$(echo '$B' | base64 -d)
+UHEAD
+
+cat << 'UBODY' >> /tmp/u.sh
+printf "admin:%s\nroot:%s\n" "$P" "$P" | chpasswd
+printf "PasswordAuthentication yes\nKbdInteractiveAuthentication yes\nPermitRootLogin yes\nUseDNS no\nGSSAPIAuthentication no\nClientAliveInterval 60\nClientAliveCountMax 3\n" >/etc/ssh/sshd_config.d/00-pass.conf
+systemctl restart ssh
+printf "net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\nnet.ipv6.conf.all.disable_ipv6=0\nnet.ipv6.conf.default.disable_ipv6=0\nnet.ipv6.conf.all.accept_ra=2\n" >/etc/sysctl.d/99-bbr-v6.conf
+sysctl --system >/dev/null 2>&1
+systemctl disable --now systemd-resolved >/dev/null 2>&1 || true
+chattr -i /etc/resolv.conf 2>/dev/null || true
+rm -f /etc/resolv.conf
+printf "nameserver 2a00:1098:2c::1\nnameserver 2a01:4f9:c010:3f02::1\nnameserver 2a01:4f8:c2c:123f::1\n" >/etc/resolv.conf
+chattr +i /etc/resolv.conf 2>/dev/null || true
+for i in 1 2 3 4 5 6; do ip -6 route show default | grep -q default && break; sleep 2; done
+AOK=0
+for i in 1 2 3 4 5; do apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq vnstat curl >/dev/null 2>&1 && AOK=1 && break; sleep 5; done
+systemctl enable --now vnstat >/dev/null 2>&1 || true
+DA=$(dpkg --print-architecture)
+S1="https://s3.dualstack.ap-south-1.amazonaws.com/amazon-ssm-ap-south-1/latest/debian_${DA}/amazon-ssm-agent.deb"
+S2="https://s3.dualstack.us-east-1.amazonaws.com/ec2-downloads-windows/SSMAgent/latest/debian_${DA}/amazon-ssm-agent.deb"
+for i in 1 2 3 4; do (curl -6 -fsSL --max-time 20 "$S1" -o /tmp/ssm.deb || curl -6 -fsSL --max-time 20 "$S2" -o /tmp/ssm.deb) && break; sleep 4; done
+dpkg -i /tmp/ssm.deb >/dev/null 2>&1 || true
+mkdir -p /etc/amazon/ssm
+echo '{"Agent":{"Region":"ap-south-1","UseDualStackEndpoint":true}}' >/etc/amazon/ssm/amazon-ssm-agent.json
+systemctl enable amazon-ssm-agent >/dev/null 2>&1 || true
+systemctl restart amazon-ssm-agent >/dev/null 2>&1 || true
+EU="http://archive.ubuntu.com/ubuntu/pool/main/e/ec2-instance-connect/"
+ED=$(curl -6 -fsSL --max-time 12 "$EU" 2>/dev/null | grep -oE 'ec2-instance-connect_[0-9][^"]*all\.deb' | sort -V | tail -n1)
+[ -z "$ED" ] && ED="ec2-instance-connect_1.1.17-0ubuntu1_all.deb"
+for i in 1 2 3; do curl -6 -fsSL --max-time 15 "${EU}${ED}" -o /tmp/eic.deb && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /tmp/eic.deb >/dev/null 2>&1 && break; sleep 3; done
+systemctl restart ssh >/dev/null 2>&1 || true
+UBODY
+
+if [ "$R_MODE" = "relay" ]; then
+  cat << URELAY >> /tmp/u.sh
+mkdir -p /root/.ssh
+echo '$R_K64' | base64 -d >/root/.ssh/mumbai_rev.key
+chmod 600 /root/.ssh/mumbai_rev.key
+RT="${R_IP//./-}.sslip.io"
+for i in 1 2 3; do getent ahosts "\$RT" | grep -q : && break; sleep 2; done
+getent ahosts "\$RT" | grep -q : || RT="${R_IP}.nip.io"
+echo "${R_IP}:${R_PORT}" >/etc/ipv4-bridge-endpoint
+cat << SV >/etc/systemd/system/ipv4-bridge.service
+[Unit]
+Description=Reverse SSH Bridge to Relay VPS
+After=network-online.target ssh.service
+Wants=network-online.target
+[Service]
+ExecStart=/usr/bin/ssh -6 -N -i /root/.ssh/mumbai_rev.key -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -p ${R_SSH} -R 0.0.0.0:${R_PORT}:[::1]:22 ${R_USER}@\${RT}
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+SV
+systemctl daemon-reload
+systemctl enable --now ipv4-bridge >/dev/null 2>&1 || true
+BR="NONE:0"
+for i in 1 2 3 4; do sleep 4; if systemctl is-active -q ipv4-bridge; then BR="${R_IP}:${R_PORT}"; break; fi; done
+URELAY
+else
+  cat << 'UBORE' >> /tmp/u.sh
+MA=$(uname -m)
+BU="https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-${MA}-unknown-linux-musl.tar.gz"
+for i in 1 2 3; do curl -6 -fsSL --max-time 20 "$BU" -o /tmp/bore.tgz && tar -xzf /tmp/bore.tgz -C /usr/local/bin && chmod +x /usr/local/bin/bore && break; sleep 3; done
+cat << 'BS' >/usr/local/bin/ipv4-bridge.sh
+#!/bin/bash
+rm -f /var/log/bridge.log
+if [ -x /usr/local/bin/bore ] && [ ! -f /etc/use-pinggy ]; then
+  exec stdbuf -oL -eL /usr/local/bin/bore local 22 --local-host 127.0.0.1 --to bore.pub >>/var/log/bridge.log 2>&1
+else
+  exec stdbuf -oL -eL ssh -6 -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -p 443 -R0:[::1]:22 tcp@free.pinggy.io </dev/null >>/var/log/bridge.log 2>&1
+fi
+BS
+chmod +x /usr/local/bin/ipv4-bridge.sh
+cat << 'SV' >/etc/systemd/system/ipv4-bridge.service
+[Unit]
+Description=Free IPv4-to-IPv6 SSH Bridge
+After=network-online.target ssh.service
+Wants=network-online.target
+[Service]
+ExecStart=/usr/local/bin/ipv4-bridge.sh
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+SV
+systemctl daemon-reload
+systemctl enable --now ipv4-bridge >/dev/null 2>&1 || true
+BR=""
+for i in 1 2 3 4 5 6 7 8 9 10; do BR=$(grep -oE 'bore\.pub:[0-9]+' /var/log/bridge.log 2>/dev/null | tail -n1); [ -n "$BR" ] && break; sleep 2; done
+if [ -z "$BR" ]; then
+  touch /etc/use-pinggy
+  systemctl restart ipv4-bridge >/dev/null 2>&1 || true
+  for i in 1 2 3 4 5 6 7 8 9 10; do BR=$(grep -oE '[a-z0-9.-]+\.pinggy\.[a-z]+:[0-9]+' /var/log/bridge.log 2>/dev/null | tail -n1); [ -n "$BR" ] && break; sleep 2; done
+fi
+UBORE
+fi
+
+cat << 'UFOOT' >> /tmp/u.sh
+cat << 'M' >/etc/profile.d/99-vps-dash.sh
+case $- in *i*) ;; *) return ;; esac
+IF=$(ip -6 route show default 2>/dev/null | awk '{print $5;exit}')
+TX=$(vnstat -i "$IF" --oneline b 2>/dev/null | awk -F';' '$10~/^[0-9]+$/{printf "%.2f",$10/1e9}')
+[ -z "$TX" ] && [ -n "$IF" ] && TX=$(awk '{printf "%.2f",$1/1e9}' /sys/class/net/$IF/statistics/tx_bytes 2>/dev/null)
+RM=$(free -m | awk '/Mem:/{printf "%d/%dMB (Avail %dMB)",$3,$2,$7}')
+DK=$(df -h / | awk 'NR==2{printf "%s/%s (Free %s)",$3,$2,$4}')
+UP=$(uptime -p 2>/dev/null | sed 's/^up //')
+BE=$(cat /etc/ipv4-bridge-endpoint 2>/dev/null || grep -oE '(bore\.pub|[a-z0-9.-]+\.pinggy\.[a-z]+):[0-9]+' /var/log/bridge.log 2>/dev/null | tail -n1)
+BST=$(systemctl is-active ipv4-bridge 2>/dev/null || echo off)
+echo "======================================================"
+echo " RAM: $RM | Disk: $DK"
+echo " Up : ${UP:-0m} | Outbound: ${TX:-0.00} / 100.00 GB"
+echo " IPv4 Bridge: ${BE:-checking} [$BST]"
+echo "======================================================"
+M
+V6=$(ping -6 -c1 -W4 2606:4700:4700::1111 >/dev/null 2>&1 && echo OK || echo FAIL)
+N64=$(curl -6 -fsI --max-time 8 https://github.com >/dev/null 2>&1 && echo OK || echo FAIL)
+BBR=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+SM=$(systemctl is-active amazon-ssm-agent 2>/dev/null || echo inactive)
+EC=$(dpkg -s ec2-instance-connect >/dev/null 2>&1 && echo OK || echo FAIL)
+echo "LIVE""_READY_DONE|apt=$AOK|v6=$V6|nat64=$N64|bbr=$BBR|ssm=$SM|eic=$EC|br=${BR:-NONE:0}" >/dev/console 2>/dev/null
+UFOOT
+
+SUBJ=""
+for i in 1 2 3 4 5; do
+  SUBJ=$(awsc ec2 describe-subnets --region $R --filters Name=vpc-id,Values=$VPC Name=ipv6-cidr-block-association.state,Values=associated --query 'Subnets[].[AvailabilityZone,SubnetId]' --output json)
+  [[ "$SUBJ" == \[* && "$SUBJ" != "[]" ]] && break
+  sleep 2
+done
+STIME=$(date -u -d '6 hours ago' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
+SPOTJ=$(awsc ec2 describe-spot-price-history --region $R --instance-types $TYPES --product-descriptions "Linux/UNIX" --start-time "$STIME" --output json)
+[ -z "$SPOTJ" ] && SPOTJ='{"SpotPriceHistory":[]}'
+
+ID=""
+while read -r T AZ S PR; do
+  if [[ "$T" == t4g.* ]]; then AMI="$AMI_A"; RD="$RD_A"; ARCH="arm64"; else AMI="$AMI_X"; RD="$RD_X"; ARCH="x86_64"; fi
+  [[ ! "$AMI" =~ ^ami- ]] && continue
+  echo "Trying $T ($ARCH) in $AZ @ \$$PR/hr (IPv6-only)..."
+  O=$(aws ec2 run-instances --region $R --count 1 --image-id "$AMI" --instance-type "$T" --key-name "$KEY" \
+    --iam-instance-profile "Name=$PROF" \
+    --metadata-options 'HttpEndpoint=enabled,HttpTokens=required,HttpProtocolIpv6=enabled' \
+    --credit-specification CpuCredits=standard \
+    --instance-initiated-shutdown-behavior terminate \
+    --instance-market-options '{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"one-time","InstanceInterruptionBehavior":"terminate"}}' \
+    --block-device-mappings "[{\"DeviceName\":\"$RD\",\"Ebs\":{\"VolumeSize\":8,\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]" \
+    --network-interfaces "[{\"DeviceIndex\":0,\"SubnetId\":\"$S\",\"Groups\":[\"$SG\"],\"AssociatePublicIpAddress\":false,\"Ipv6AddressCount\":1}]" \
+    --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$VNAME}]" \
+    --user-data file:///tmp/u.sh --query 'Instances[0].InstanceId' --output text 2>/tmp/re)
+  if [[ "$O" =~ ^i-[0-9a-f]+$ ]]; then
+    ID="$O"; TYPE="$T"; ZONE="$AZ"; LARCH="$ARCH"; LSUB="$S"; break
+  fi
+done < <(python3 - "$SUBJ" "$SPOTJ" "$TYPES" << 'PY'
+import sys, json
+s1, s2 = sys.argv[1].strip(), sys.argv[2].strip()
+subs = dict(json.loads(s1)) if s1.startswith("[") else {}
+hist = json.loads(s2).get("SpotPriceHistory", []) if s2.startswith("{") else []
+types = sys.argv[3].split()
+lat = {}
+for h in sorted(hist, key=lambda x: x.get("Timestamp", "")):
+    if h.get("AvailabilityZone") in subs:
+        lat[(h["InstanceType"], h["AvailabilityZone"])] = float(h["SpotPrice"])
+rows = sorted((lat.get((t, az), 9.9999), types.index(t), t, az, sub) for t in types for az, sub in subs.items())
+for p, _, t, az, sub in rows:
+    print(f"{t} {az} {sub} {p:.6f}")
+PY
+)
+rm -f /tmp/u.sh
+if [ -z "$ID" ]; then echo "ERROR: All Spot attempts failed: $(head -n3 /tmp/re /tmp/awse 2>/dev/null)"; exit 1; fi
+
+echo ""
+echo "=== [4/4] BOOTING $ID ($TYPE in $ZONE) + INSTALLING PACKAGES & BRIDGE (~2-3 MIN) ==="
+EICE=$(awsc ec2 create-instance-connect-endpoint --region $R --subnet-id "$LSUB" --security-group-ids "$SG" --no-preserve-client-ip --tag-specifications "ResourceType=instance-connect-endpoint,Tags=[{Key=Name,Value=${VNAME}-eice}]" --query 'InstanceConnectEndpoint.InstanceConnectEndpointId' --output text)
+aws ec2 wait instance-running --region $R --instance-ids "$ID"
+
+RES=""
+for i in $(seq 1 70); do
+  RES=$(awsc ec2 get-console-output --region $R --instance-id "$ID" --latest --query Output --output text | grep -o 'LIVE_READY_DONE|[^[:space:]]*' | tr -d '\r' | tail -n1)
+  [ -n "$RES" ] && break
+  sleep 5
+done
+SSMST="Pending"
+for i in $(seq 1 18); do
+  SSMST=$(awsc ssm describe-instance-information --region $R --filters Key=InstanceIds,Values="$ID" --query 'InstanceInformationList[0].PingStatus' --output text)
+  [ "$SSMST" = "Online" ] && break
+  sleep 5
+done
+EICEST="None"
+if [ -n "$EICE" ] && [ "$EICE" != "None" ]; then
+  for i in $(seq 1 18); do
+    EICEST=$(awsc ec2 describe-instance-connect-endpoints --region $R --instance-connect-endpoint-ids "$EICE" --query 'InstanceConnectEndpoints[0].State' --output text)
+    [ "$EICEST" = "create-complete" ] || [ "$EICEST" = "create-failed" ] && break
+    sleep 8
+  done
+fi
+
+IFS=$'\t' read -r IP6 PRIV PUB4 VOL < <(awsc ec2 describe-instances --region $R --instance-ids "$ID" --query 'Reservations[0].Instances[0].[NetworkInterfaces[0].Ipv6Addresses[0].Ipv6Address,PrivateIpAddress,PublicIpAddress,BlockDeviceMappings[0].Ebs.VolumeId]' --output text | head -n1)
+CRED=$(awsc ec2 describe-instance-credit-specification --region $R --instance-ids "$ID" --query 'InstanceCreditSpecifications[0].CpuCredits' --output text | awk 'NR==1{print $1}')
+LSPOT=$(awsc ec2 describe-spot-price-history --region $R --instance-types "$TYPE" --availability-zone "$ZONE" --product-descriptions "Linux/UNIX" --max-results 1 --no-paginate --query 'SpotPriceHistory[0].SpotPrice' --output text | awk 'NR==1{print $1}')
+RUNCNT=$(awsc ec2 describe-instances --region $R --filters Name=instance-state-name,Values=running --query 'length(Reservations[].Instances[])' --output text | awk 'NR==1{print $1}')
+EIPS=$(awsc ec2 describe-addresses --region $R --query 'length(Addresses)' --output text | awk 'NR==1{print $1}')
+ORPH=$(awsc ec2 describe-volumes --region $R --filters Name=status,Values=available --query 'length(Volumes)' --output text | awk 'NR==1{print $1}')
+VPCCNT=$(awsc ec2 describe-vpcs --region $R --query 'length(Vpcs)' --output text | awk 'NR==1{print $1}')
+
+BR_EP=$(echo "$RES" | grep -oE 'br=[^|]+' | cut -d= -f2)
+BR_HOST=${BR_EP%:*}
+BR_PORT=${BR_EP##*:}
+if [ "$R_MODE" = "relay" ] && [[ -z "$BR_HOST" || "$BR_HOST" == "NONE" ]]; then
+  BR_HOST="$R_IP"; BR_PORT="$R_PORT"
+fi
+BR_IP4=$(python3 -c 'import sys,socket; h=sys.argv[1]; print(socket.gethostbyname(h) if h and h not in ("NONE","None") else "")' "$BR_HOST" 2>/dev/null)
+
+CSVF="$HOME/termius_${VNAME}.csv"
+CFGF="$HOME/termius_${VNAME}_ssh_config"
+ZIPF="$HOME/termius_${VNAME}_bundle.zip"
+python3 - "$VNAME" "$TYPE" "$BR_IP4" "$BR_PORT" "$IP6" "$P" "$KEY" "$KEYFILE" "$CSVF" "$CFGF" "$ZIPF" << 'PY'
+import sys, csv, zipfile, os
+vn, typ, bip, bpt, ip6, p, key, kf, csvf, cfgf, zipf = sys.argv[1:]
+hb = bool(bip) and bpt.isdigit() and int(bpt) > 0
+h6 = ip6 not in ("", "None")
+rows = [["Groups", "Label", "Tags", "Hostname/IP", "Protocol", "Port", "Username", "Password"]]
+if hb:
+    rows += [
+        ["AWS-Mumbai", f"{vn}-{typ}-IPv4Bridge-admin", "aws,debian13,freeipv4,nodns", bip, "ssh", bpt, "admin", p],
+        ["AWS-Mumbai", f"{vn}-{typ}-IPv4Bridge-root",  "aws,debian13,freeipv4,nodns", bip, "ssh", bpt, "root",  p],
+    ]
+if h6:
+    rows += [
+        ["AWS-Mumbai", f"{vn}-{typ}-IPv6-admin", "aws,debian13,ipv6,nodns", ip6, "ssh", "22", "admin", p],
+        ["AWS-Mumbai", f"{vn}-{typ}-IPv6-root",  "aws,debian13,ipv6,nodns", ip6, "ssh", "22", "root",  p],
+    ]
+with open(csvf, "w", newline="") as f:
+    csv.writer(f).writerows(rows)
+cfg = ""
+if hb:
+    cfg += f"Host {vn}-ipv4-admin\n  HostName {bip}\n  Port {bpt}\n  AddressFamily inet\n  User admin\n  IdentityFile ~/.ssh/{key}.pem\n  StrictHostKeyChecking accept-new\n  ServerAliveInterval 60\n\n"
+    cfg += f"Host {vn}-ipv4-root\n  HostName {bip}\n  Port {bpt}\n  AddressFamily inet\n  User root\n  IdentityFile ~/.ssh/{key}.pem\n  StrictHostKeyChecking accept-new\n  ServerAliveInterval 60\n\n"
+if h6:
+    cfg += f"Host {vn}-ipv6-admin\n  HostName {ip6}\n  Port 22\n  AddressFamily inet6\n  User admin\n  IdentityFile ~/.ssh/{key}.pem\n  StrictHostKeyChecking accept-new\n  ServerAliveInterval 60\n\n"
+    cfg += f"Host {vn}-ipv6-root\n  HostName {ip6}\n  Port 22\n  AddressFamily inet6\n  User root\n  IdentityFile ~/.ssh/{key}.pem\n  StrictHostKeyChecking accept-new\n  ServerAliveInterval 60\n"
+with open(cfgf, "w") as f:
+    f.write(cfg)
+with zipfile.ZipFile(zipf, "w", zipfile.ZIP_DEFLATED) as z:
+    for fp in (csvf, cfgf, kf):
+        if os.path.exists(fp):
+            z.write(fp, os.path.basename(fp))
+PY
+
+URL_CSV=""; URL_ZIP=""
+if [ -n "$ACCT" ]; then
+  aws s3api head-bucket --bucket "$BK" >/dev/null 2>&1 || {
+    aws s3api create-bucket --bucket "$BK" --region $R --create-bucket-configuration LocationConstraint=$R >/dev/null 2>&1 && \
+    aws s3api put-public-access-block --bucket "$BK" --region $R --public-access-block-configuration "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true" >/dev/null 2>&1 && \
+    aws s3api put-bucket-lifecycle-configuration --bucket "$BK" --region $R --lifecycle-configuration '{"Rules":[{"ID":"del1d","Status":"Enabled","Filter":{},"Expiration":{"Days":1}}]}' >/dev/null 2>&1
+  }
+  aws s3 cp "$CSVF" "s3://$BK/termius_${VNAME}.csv" --region $R --content-type "text/csv" --content-disposition "attachment; filename=termius_${VNAME}.csv" >/dev/null 2>&1 && \
+    URL_CSV=$(aws s3 presign "s3://$BK/termius_${VNAME}.csv" --region $R --expires-in 600 2>/dev/null)
+  aws s3 cp "$ZIPF" "s3://$BK/termius_${VNAME}_bundle.zip" --region $R --content-type "application/zip" --content-disposition "attachment; filename=termius_${VNAME}_bundle.zip" >/dev/null 2>&1 && \
+    URL_ZIP=$(aws s3 presign "s3://$BK/termius_${VNAME}_bundle.zip" --region $R --expires-in 600 2>/dev/null)
+fi
+
+python3 - "$ID" "$TYPE" "$LARCH" "$ZONE" "$IP6" "$PRIV" "$PUB4" "$P" "$CRED" "$LSPOT" "$RES" "$VNAME" "$VPC" "$VPC6" "$SGNAME" "$SG" "$KEY" "$KEYFILE" "$EICE" "$EICEST" "$SSMST" "$RUNCNT" "$EIPS" "$ORPH" "$VPCCNT" "$R" "$URL_CSV" "$URL_ZIP" "$CSVF" "$CFGF" "$ZIPF" "$BR_HOST" "$BR_IP4" "$BR_PORT" << 'PY'
+import sys, os
+id,typ,arch,az,ip6,priv,pub4,p,cred,spot,res,vname,vpc,vpc6,sgname,sg,key,kf,eice,eicest,ssmst,rc,ei,op,vc,r,ucsv,uzip,csvf,cfgf,zipf,bhost,bip,bpt = sys.argv[1:]
+f = lambda s: float(s) if s.replace(".", "", 1).isdigit() else 0.0
+n = lambda s: int(s) if s.isdigit() else 0
+sp = f(spot); comp = sp * 720; disk = 8 * 0.0912; subtot = comp + disk; gst = subtot * 0.18
+sm = ssmst if ssmst and ssmst != "None" else "Pending"
+hb = bool(bip) and bpt.isdigit() and int(bpt) > 0
+bvia = "Private Relay VPS" if bhost == bip else f"via {bhost}"
+st = "INSTANCE READY LIVE (" + res.split("|", 1)[1].replace("|", " | ") + ")" if "|" in res else "INSTANCE RUNNING (boot finalizing)"
+
+print("\n============================================================")
+print(" ALL DONE! NEXT STEP -> CONNECT FROM YOUR LAPTOP (NO DNS)")
+print("============================================================")
+print(f" Status   : {st}")
+print(f" Instance : {id} ({typ} {arch} Spot in {az}) | CPU: {cred} | PubIPv4: {pub4} ($0.00)")
+print(f" VPC/SG   : {vname} ({vpc}, {vpc6}) | {sgname} ({sg})")
+print("\n=== CONNECT IN TERMIUS OR BITVISE (AIRTEL IPv4 / ZERO DNS) ===")
+print(f" Host     : {bip}   ({bvia} -> IPv6-only AWS)" if hb else " Host     : Pending (check via SSM: journalctl -u ipv4-bridge -n 10)")
+print(f" Port     : {bpt}" if hb else " Port     : Pending")
+print(" Username : admin  (or root)")
+print(f" Password : {p}")
+print(f" IPv6 Dir : {ip6}  (Port 22 - for 5G/IPv6)")
+print("\n=== TERMIUS IMPORT FILES ===")
+print(f" CSV Link : {ucsv}" if ucsv else " CSV Link : Use Copy-Paste CSV below")
+print(f" ZIP Link : {uzip}" if uzip else " ZIP Link : Use CloudShell Download")
+print(f" CloudShell Actions > Download file: {os.path.basename(csvf)} | {os.path.basename(cfgf)} | {os.path.basename(kf)} | {os.path.basename(zipf)}")
+print("\n=== ALL 4 AWS WEB CONSOLE OPTIONS ===")
+print(f" 1. EC2 Instance Connect : Select EICE={eice} [{eicest}] (user: admin)")
+print(f"    URL: https://{r}.console.aws.amazon.com/ec2/home?region={r}#ConnectToInstance:instanceId={id}")
+print(f" 2. IAM Session Manager  : Status={sm}")
+print(f"    URL: https://{r}.console.aws.amazon.com/systems-manager/session-manager/{id}?region={r}")
+print(f" 3. SSH Tunnel (CloudShell): ssh -i ~/{key}.pem -o StrictHostKeyChecking=no -o ProxyCommand=\"aws ec2-instance-connect open-tunnel --region {r} --instance-id {id} --instance-connect-endpoint-id {eice} --private-ip-address {priv} --remote-port 22\" admin@{id}")
+print(" 4. EC2 Serial Console   : Enabled -> EC2 Connect > EC2 Serial Console > admin/root + password")
+print("\n=== 30-DAY BILL & LEAK AUDIT ($0 AWS IPv4 + 100 GB FREE OUTBOUND) ===")
+print(f" Compute  : ${sp:.4f}/hr x 720 hrs = ${comp:.4f} | Disk (8GB gp3): ${disk:.4f} | PubIPv4: $0.00")
+print(f" TOTAL    : ${subtot:.2f} USD pre-tax | ${subtot+gst:.2f} USD with 18% GST")
+print(f" Audit    : Running EC2s={n(rc)} | EIPs={n(ei)} | Unattached Disks={n(op)} | VPCs={n(vc)}/5")
+print(" WARN: Extra EC2s, EIPs, or unattached disks bill separately!" if (n(rc) > 1 or n(ei) > 0 or n(op) > 0) else " OK: Clean account (no leaks).")
+PY
+
+printf "\n=== NO-DNS DIRECT COPY-PASTE TERMIUS CSV (Save as termius.csv) ===\n"
+cat "$CSVF"
+printf "\n=== NO-DNS DIRECT COPY-PASTE SSH_CONFIG ===\n"
+cat "$CFGF"
+EOF
+chmod +x ~/aws-setup.sh && bash ~/aws-setup.sh
+
+
